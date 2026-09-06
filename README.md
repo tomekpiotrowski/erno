@@ -38,21 +38,22 @@ cd my_app
 erno dev
 ```
 
-That writes `api/`, `app/`, and `www/`, creates `my_app_development` and `my_app_test`, and starts the dev servers. A verified demo user (`dev@example.com` / `password`) is seeded on first run. `erno new` can start `erno dev` itself — it asks on a TTY; `--dev` / `--no-dev` skip the prompt.
+That writes `api/`, `app/`, `www/`, and `admin/`, creates `my_app_development` and `my_app_test`, and starts the dev servers. A verified demo user (`dev@example.com` / `password`) is seeded on first run. `erno new` can start `erno dev` itself — it asks on a TTY; `--dev` / `--no-dev` skip the prompt.
 
 | Surface | URL |
 |---|---|
 | Marketing | http://localhost:4321 |
 | Product app | http://localhost:4200 |
+| Operator console | http://localhost:4300 |
 | API | http://localhost:3000 |
 
-To point the new project at this checkout instead of git (and copy `admin/` in):
+The operator console logs in with password `admin`. To point the new project at this checkout instead of git:
 
 ```sh
 erno new my_app --erno-path /path/to/erno
 ```
 
-`erno dev` then also serves the operator console at http://localhost:4300 (password `admin`). Telemetry backends are the collector's, and live in the erno-monitoring repository.
+Telemetry backends are the collector's, and live in the erno-monitoring repository.
 
 Docs: [getting started](docs/src/content/docs/getting-started.md) and the [CLI overview](docs/src/content/docs/cli/index.md). To read them locally, `cd docs && bun install && bun run dev`.
 

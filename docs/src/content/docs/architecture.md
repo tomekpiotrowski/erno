@@ -20,6 +20,7 @@ Consuming apps are **not** this monorepo: `erno new` generates a separate projec
   erno CLI  ──scaffolds / deploys──►  your project
                                         ├── api/   (Axum + erno)           → api.product.com
                                         ├── app/   (Ionic + erno-angular)  → app.product.com
+                                        ├── admin/ (operator console)      → admin.product.com
                                         └── www/   (Astro static landing)  → product.com
                                               │
                     app ── HTTPS + WebSocket ─┘

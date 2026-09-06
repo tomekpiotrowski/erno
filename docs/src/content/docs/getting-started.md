@@ -54,17 +54,19 @@ This creates:
 my_app/
 ├── api/     # Rust backend (erno library)
 ├── app/     # Ionic / Angular / Capacitor product app (erno-angular)
+├── admin/   # Operator console
 └── www/     # Astro static marketing / landing page
 ```
 
 It also creates `my_app_development` and `my_app_test` databases.
 
-The API applies pending migrations on boot. `erno new` can start all three dev servers via `erno dev` (it asks on a TTY; pass `--dev` or `--no-dev` to skip the prompt):
+The API applies pending migrations on boot. `erno new` can start the dev servers via `erno dev` (it asks on a TTY; pass `--dev` or `--no-dev` to skip the prompt):
 
 | Surface | URL |
 |---------|-----|
 | Marketing | http://localhost:4321 |
 | Product app | http://localhost:4200 |
+| Operator console | http://localhost:4300 |
 | API | http://localhost:3000 |
 
 When developing against a local erno checkout:

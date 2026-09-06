@@ -121,7 +121,7 @@ pub async fn handle_new(
     install_e2e_deps(&dest);
     write_ci_workflow(&dest, name);
     ui::ok("GitHub Actions CI (.github/workflows/ci.yml)");
-    copy_admin(&dest, erno_path);
+    create_admin(&dest);
 
     ui::section(ui::icon::DATABASE, "Databases");
 
@@ -479,43 +479,40 @@ fn create_www(dest: &Path, name: &str) {
     ui::ok("marketing site (www/)");
 }
 
-fn copy_admin(dest: &Path, erno_path: Option<&str>) {
-    let Some(erno_path) = erno_path else {
-        return;
-    };
-    let src = PathBuf::from(erno_path).join("admin");
-    if !src.join("package.json").is_file() {
-        return;
-    }
-    let dst = dest.join("admin");
-    copy_dir_filtered(&src, &dst);
+/// Write the operator SPA into `admin/`.
+///
+/// A generated app needs the console even when it pins erno from git rather
+/// than a local checkout. `--erno-path` is only for unpublished crate deps.
+///
+/// Files come from `admin/` in this repo, embedded by `cli/build.rs`.
+fn create_admin(dest: &Path) {
+    write_admin(dest);
     ui::ok("admin/");
 }
 
-fn copy_dir_filtered(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).ok();
-    let Ok(entries) = std::fs::read_dir(src) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        // Build output and history are never part of a scaffold.
-        if name == "node_modules"
-            || name == "dist"
-            || name == ".angular"
-            || name == "target"
-            || name == ".git"
-        {
-            continue;
-        }
-        let from = entry.path();
-        let to = dst.join(name);
-        if from.is_dir() {
-            copy_dir_filtered(&from, &to);
-        } else {
-            let _ = std::fs::copy(&from, &to);
-        }
+fn write_admin(dest: &Path) {
+    let admin = dest.join("admin");
+    for (rel, bytes) in embedded_admin::FILES {
+        write_bytes(&admin.join(rel), bytes);
     }
+}
+
+mod embedded_admin {
+    include!(concat!(env!("OUT_DIR"), "/embedded_admin.rs"));
+}
+
+fn write_bytes(path: &Path, content: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap_or_else(|e| {
+            ui::abort(&format!(
+                "failed to create directory {}: {e}",
+                parent.display()
+            ));
+        });
+    }
+    fs::write(path, content).unwrap_or_else(|e| {
+        ui::abort(&format!("failed to write {}: {e}", path.display()));
+    });
 }
 
 fn install_www_deps(dest: &Path) {
@@ -915,6 +912,7 @@ mod tests {
         assert!(yaml.contains("cargo fmt --all --check"), "{yaml}");
         assert!(yaml.contains("cargo clippy"), "{yaml}");
         assert!(yaml.contains("needs: api"), "{yaml}");
+        assert!(yaml.contains("working-directory: admin"), "{yaml}");
         assert!(yaml.contains("pg_isready -U acme"), "{yaml}");
         assert!(
             yaml.contains("cargo build"),
@@ -960,18 +958,60 @@ mod tests {
     }
 
     #[test]
-    fn gitignore_ignores_playwright_output() {
+    fn gitignore_covers_generated_output() {
         let gitignore = include_str!("../../templates/.gitignore");
         for path in [
             "/e2e/node_modules",
             "/e2e/test-results",
             "/e2e/playwright-report",
+            "/admin/node_modules",
+            "/admin/dist",
+            "/admin/.angular",
         ] {
             assert!(
                 gitignore.lines().any(|line| line.trim() == path),
                 "generated .gitignore must ignore {path}"
             );
         }
+    }
+
+    #[test]
+    fn embedded_admin_includes_the_spa_entrypoints() {
+        let names: Vec<_> = super::embedded_admin::FILES
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        for required in [
+            "package.json",
+            "bun.lock",
+            "src/main.ts",
+            "proxy.conf.json",
+            "angular.json",
+            "src/app/pages/dashboard.page.ts",
+        ] {
+            assert!(names.contains(&required), "missing {required} in {names:?}");
+        }
+        assert!(
+            !names.iter().any(|n| n.contains("node_modules")),
+            "scaffold must not embed node_modules: {names:?}"
+        );
+    }
+
+    #[test]
+    fn write_admin_creates_the_spa_without_a_local_erno_checkout() {
+        let dir = scratch_dir("erno-admin-scaffold");
+        super::write_admin(&dir);
+        let pkg = std::fs::read_to_string(dir.join("admin/package.json")).unwrap();
+        assert!(
+            pkg.contains("\"name\": \"erno-admin\""),
+            "expected erno-admin package.json, got:\n{pkg}"
+        );
+        assert!(dir.join("admin/src/main.ts").is_file());
+        assert!(dir.join("admin/src/app/pages/dashboard.page.ts").is_file());
+        assert!(dir.join("admin/proxy.conf.json").is_file());
+        assert!(dir.join("admin/bun.lock").is_file());
+        assert!(!dir.join("admin/node_modules").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -453,6 +453,9 @@ Scaffolds a new full-stack project under `./<name>/`:
 │       └── app/
 │           ├── auth/           # login, register, forgot/reset password, verify email
 │           └── home/           # authenticated home page
+├── admin/                      # Operator console (admin.example.com)
+│   ├── package.json
+│   └── src/
 └── www/                        # Astro static marketing site (SEO landing page)
     ├── package.json
     ├── astro.config.mjs
@@ -461,7 +464,7 @@ Scaffolds a new full-stack project under `./<name>/`:
 
 Also creates the `<name>_development` and `<name>_test` PostgreSQL databases using the admin credentials from `~/.erno/config.toml`.
 
-`.github/workflows/ci.yml` is **test CI**: format, clippy, API tests, app lint/build, www build, and Playwright e2e. Image publishing is a separate workflow written later by [`erno deploy init`](/cli/deploy/).
+`.github/workflows/ci.yml` is **test CI**: format, clippy, API tests, app lint/build, www build, admin build/test, and Playwright e2e. Image publishing is a separate workflow written later by [`erno deploy init`](/cli/deploy/).
 
 ### Local URLs
 
@@ -469,6 +472,7 @@ Also creates the `<name>_development` and `<name>_test` PostgreSQL databases usi
 |---------|-----|----------------------------|
 | Marketing (`www/`) | http://localhost:4321 | `example.com` |
 | Product app (`app/`) | http://localhost:4200 | `app.example.com` |
+| Operator console (`admin/`) | http://localhost:4300 | `admin.example.com` |
 | API (`api/`) | http://localhost:3000 | `api.example.com` |
 
 After scaffolding, `erno new` asks whether to start `erno dev` (default yes on a TTY). `--dev` starts without asking; `--no-dev` skips. Non-interactive runs do not start servers. Landing page CTAs point at the app origin (`PUBLIC_APP_URL`, default `http://localhost:4200`).
