@@ -11,7 +11,10 @@ use uuid::Uuid;
 
 use crate::{
     app::App,
-    billing::models::{stripe_subscription, subscription_status::SubscriptionStatus},
+    billing::{
+        cache::update_user_subscription_cache,
+        models::{stripe_subscription, subscription_status::SubscriptionStatus},
+    },
     database::models::user,
 };
 
@@ -333,25 +336,4 @@ fn timestamp_to_naive(ts: stripe::Timestamp) -> NaiveDateTime {
     DateTime::from_timestamp(ts, 0)
         .unwrap_or_else(Utc::now)
         .naive_utc()
-}
-
-pub async fn update_user_subscription_cache(
-    db: &sea_orm::DatabaseConnection,
-    user_id: Uuid,
-    subscription_id: Option<Uuid>,
-    subscription_type: Option<String>,
-    subscription_plan: Option<String>,
-) -> Result<(), sea_orm::DbErr> {
-    use sea_orm::ActiveValue::Set;
-
-    let active_user = user::ActiveModel {
-        id: Set(user_id),
-        subscription_id: Set(subscription_id),
-        subscription_type: Set(subscription_type),
-        subscription_plan: Set(subscription_plan),
-        ..Default::default()
-    };
-
-    user::Entity::update(active_user).exec(db).await?;
-    Ok(())
 }

@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     app::App,
-    billing::{handlers::webhooks::update_user_subscription_cache, models::gift_subscription},
+    billing::{cache::update_user_subscription_cache, models::gift_subscription},
 };
 
 #[derive(Debug, Deserialize)]

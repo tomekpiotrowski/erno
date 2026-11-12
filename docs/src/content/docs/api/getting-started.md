@@ -26,6 +26,23 @@ That follows the default branch. `erno new` pins a release tag instead.
 
 Erno requires Rust **1.88.0** or later.
 
+### Optional features
+
+Two parts of Erno pull in large dependencies and can be left out. Both are on by default.
+
+| Feature | Provides | Without it |
+|---------|----------|------------|
+| `stripe` | Stripe checkout, customer portal, webhooks, and the Stripe clean-up jobs on account deletion | Those routes and jobs do not exist. Trial and gift subscriptions still work. |
+| `s3` | The S3-compatible [storage](../storage) backend | Only local storage. Configuring `storage.backend = "s3"` stops the boot with an explanation. |
+
+An application that needs neither builds faster and smaller:
+
+```toml
+erno = { git = "https://github.com/tomekpiotrowski/erno", default-features = false }
+```
+
+The database tables are the same either way.
+
 ## Minimal application
 
 ```rust
@@ -127,6 +144,7 @@ Every Erno application exposes these commands via `cargo run --`:
 | `db console` | Open a psql session |
 | `db reset` | Drop all tables and types, then migrate up |
 | `routes` | List all registered routes |
+| `users create <email>` | Create an account that can sign in straight away (see [Closed registration](../authentication#closed-registration)) |
 | `generate-jwt-secret` | Print a random secret suitable for `[auth].secret` |
 | `version` | Show version and build info |
 

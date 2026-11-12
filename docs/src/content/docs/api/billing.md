@@ -65,6 +65,8 @@ A common pattern is to call this inside the post-registration flow or in a backg
 
 ## Billing routes
 
+The checkout, portal and webhook routes need the `stripe` Cargo feature (on by default; see [Optional features](../getting-started#optional-features)). Without it only `/admin/gift` is mounted.
+
 Mount `billing_router` in your app router to expose the Stripe endpoints:
 
 ```rust

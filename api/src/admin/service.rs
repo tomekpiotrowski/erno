@@ -16,7 +16,7 @@ use crate::{
         UserSummary,
     },
     billing::{
-        handlers::webhooks::update_user_subscription_cache,
+        cache::update_user_subscription_cache,
         lookup::{load_current_subscription, CurrentSubscription},
         models::{gift_subscription, stripe_subscription, trial_subscription},
     },

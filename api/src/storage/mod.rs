@@ -20,6 +20,7 @@ pub mod delete_user_files_job;
 pub mod error;
 pub mod local;
 pub mod models;
+#[cfg(feature = "s3")]
 pub mod s3;
 pub mod service;
 
@@ -29,12 +30,14 @@ pub use models::file_attachment;
 pub use service::StorageService;
 
 use local::LocalStorage;
+#[cfg(feature = "s3")]
 use s3::S3Storage;
 
 /// File storage backend — local disk, S3-compatible (AWS, Digital Ocean Spaces, MinIO), or mock for tests.
 #[derive(Clone)]
 pub enum FileStorage {
     Local(LocalStorage),
+    #[cfg(feature = "s3")]
     S3(S3Storage),
     Mock(Arc<Mutex<HashMap<String, Bytes>>>),
 }
@@ -49,12 +52,17 @@ impl FileStorage {
                     .unwrap_or_else(|| "./storage".to_string());
                 Self::Local(LocalStorage::new(path))
             }
+            #[cfg(feature = "s3")]
             StorageBackend::S3 => {
                 let s3_config = config
                     .s3
                     .as_ref()
                     .expect("storage.s3 config is required when storage.backend = \"s3\"");
                 Self::S3(S3Storage::new(s3_config))
+            }
+            #[cfg(not(feature = "s3"))]
+            StorageBackend::S3 => {
+                panic!("storage.backend = \"s3\" needs the erno crate built with its `s3` feature")
             }
         }
     }
@@ -70,6 +78,7 @@ impl FileStorage {
     const fn backend_name(&self) -> &'static str {
         match self {
             Self::Local(_) => "local",
+            #[cfg(feature = "s3")]
             Self::S3(_) => "s3",
             Self::Mock(_) => "mock",
         }
@@ -231,6 +240,7 @@ impl FileStorage {
 
         let result = match self {
             Self::Local(s) => s.download(key).await,
+            #[cfg(feature = "s3")]
             Self::S3(s) => s.download(key).await,
             Self::Mock(m) => m
                 .lock()
@@ -253,6 +263,7 @@ impl FileStorage {
     pub async fn delete(&self, key: &str) -> Result<(), StorageError> {
         match self {
             Self::Local(s) => s.delete(key).await,
+            #[cfg(feature = "s3")]
             Self::S3(s) => s.delete(key).await,
             Self::Mock(m) => {
                 m.lock().unwrap().remove(key);
@@ -264,6 +275,7 @@ impl FileStorage {
     pub async fn url(&self, key: &str, expires_in: Duration) -> Result<String, StorageError> {
         match self {
             Self::Local(s) => s.url(key, expires_in).await,
+            #[cfg(feature = "s3")]
             Self::S3(s) => s.url(key, expires_in).await,
             Self::Mock(_) => Ok(format!("/storage/{}", key)),
         }
@@ -288,6 +300,7 @@ impl FileStorage {
 
         let result = match self {
             Self::Local(s) => s.upload(key, data, content_type).await,
+            #[cfg(feature = "s3")]
             Self::S3(s) => s.upload(key, data, content_type).await,
             Self::Mock(m) => {
                 m.lock().unwrap().insert(key.to_string(), data);
@@ -498,6 +511,34 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// Asking for S3 from a build without it must stop the boot with the
+    /// reason, not fall back to another backend and scatter files.
+    #[cfg(not(feature = "s3"))]
+    #[test]
+    #[should_panic(expected = "needs the erno crate built with its `s3` feature")]
+    fn s3_backend_without_the_s3_feature_refuses_to_start() {
+        use crate::config::{StorageBackend, StorageConfig};
+
+        FileStorage::from_config(&StorageConfig {
+            backend: StorageBackend::S3,
+            local_path: None,
+            s3: None,
+        });
+    }
+
+    #[test]
+    fn local_backend_needs_no_feature() {
+        use crate::config::{StorageBackend, StorageConfig};
+
+        let storage = FileStorage::from_config(&StorageConfig {
+            backend: StorageBackend::Local,
+            local_path: Some("./storage".to_string()),
+            s3: None,
+        });
+
+        assert!(matches!(storage, FileStorage::Local(_)));
     }
 
     #[tokio::test]

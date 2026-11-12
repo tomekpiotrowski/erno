@@ -13,7 +13,12 @@ categories = ["web-programming", "asynchronous"]
 rust-version.workspace = true
 
 [features]
-default = []
+default = ["stripe", "s3"]
+# Stripe checkout, customer portal, webhooks and the Stripe clean-up jobs.
+# Trial and gift subscriptions do not need it.
+stripe = ["dep:async-stripe"]
+# The S3-compatible file storage backend. Local storage does not need it.
+s3 = ["dep:aws-sdk-s3", "dep:aws-config"]
 test-utils = ["dep:axum-test", "dep:lets_expect"]
 
 [dependencies]
@@ -57,9 +62,9 @@ regex = "1.11.1"
 validator = { version = "0.20.0", features = ["derive"] }
 time = { version = "0.3.41", features = ["formatting", "local-offset"] }
 futures-util = "0.3"
-async-stripe = { version = "0.40", features = ["runtime-tokio-hyper"] }
-aws-sdk-s3 = "1"
-aws-config = "1"
+async-stripe = { version = "0.40", features = ["runtime-tokio-hyper"], optional = true }
+aws-sdk-s3 = { version = "1", optional = true }
+aws-config = { version = "1", optional = true }
 bytes = "1"
 reqwest = { workspace = true }
 axum-test = { workspace = true, optional = true }

@@ -63,6 +63,8 @@ For the S3 backend, `url` returns a presigned URL valid for `expires_in`. If `st
 
 ## Configuration
 
+The S3 backend needs the `s3` Cargo feature (on by default; see [Optional features](../getting-started#optional-features)).
+
 ### Local
 
 ```toml

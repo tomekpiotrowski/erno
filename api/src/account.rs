@@ -2,21 +2,22 @@
 //!
 //! Docs: docs/src/content/docs/api/authentication.md
 
-use std::{collections::HashSet, sync::Arc};
+#[cfg(feature = "stripe")]
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use sea_orm::{ColumnTrait, DatabaseTransaction, DbErr, EntityTrait, QueryFilter};
+#[cfg(feature = "stripe")]
+use sea_orm::{ColumnTrait, QueryFilter};
+use sea_orm::{DatabaseTransaction, DbErr, EntityTrait};
 use uuid::Uuid;
 
-use crate::{
-    billing::{
-        jobs::{cancel_stripe_subscription_job, delete_stripe_customer_job},
-        models::{stripe_subscription, subscription_status::SubscriptionStatus},
-    },
-    database::models::user,
-    job_queue::JobQueue,
-    storage::delete_user_files_job,
+#[cfg(feature = "stripe")]
+use crate::billing::{
+    jobs::{cancel_stripe_subscription_job, delete_stripe_customer_job},
+    models::{stripe_subscription, subscription_status::SubscriptionStatus},
 };
+use crate::{database::models::user, job_queue::JobQueue, storage::delete_user_files_job};
 
 /// Hook for deleting app-owned, per-user data during account deletion.
 ///
@@ -62,6 +63,7 @@ pub async fn purge_user_account(
     // active/past-due subscription must be cancelled (a user can have several
     // rows — one per checkout) and every customer object deleted, or a deleted
     // user keeps getting billed / retains PII at Stripe.
+    #[cfg(feature = "stripe")]
     let subscriptions = stripe_subscription::Entity::find()
         .filter(stripe_subscription::Column::UserId.eq(user_id))
         .all(txn)
@@ -85,8 +87,40 @@ pub async fn purge_user_account(
 
     // External cleanup is enqueued in the same transaction so it is atomic with
     // the delete, and runs asynchronously with retries.
+    #[cfg(feature = "stripe")]
+    enqueue_stripe_cleanup(txn, job_queue, &subscriptions).await?;
+    job_queue
+        .enqueue_by_name(
+            txn,
+            delete_user_files_job::JOB_NAME,
+            serde_json::json!({ "user_id": user_id }),
+        )
+        .await?;
+    // The user's error reports live in the monitoring deployment, across a
+    // network boundary. Enqueued unconditionally: the handler no-ops when no
+    // collector is configured, and the job row is then a durable record that
+    // erasure was attempted.
+    job_queue
+        .enqueue_by_name(
+            txn,
+            crate::error_reporting::anonymize_user_job::JOB_NAME,
+            serde_json::json!({ "user_id": user_id }),
+        )
+        .await?;
+
+    Ok(())
+}
+
+/// Cancel every live Stripe subscription of a deleted user and delete their
+/// Stripe customer objects, as jobs in the deleting transaction.
+#[cfg(feature = "stripe")]
+async fn enqueue_stripe_cleanup(
+    txn: &DatabaseTransaction,
+    job_queue: &JobQueue,
+    subscriptions: &[stripe_subscription::Model],
+) -> Result<(), DbErr> {
     let mut customer_ids = HashSet::new();
-    for subscription in &subscriptions {
+    for subscription in subscriptions {
         if matches!(
             subscription.status,
             SubscriptionStatus::Active | SubscriptionStatus::PastDue
@@ -112,25 +146,6 @@ pub async fn purge_user_account(
             )
             .await?;
     }
-    job_queue
-        .enqueue_by_name(
-            txn,
-            delete_user_files_job::JOB_NAME,
-            serde_json::json!({ "user_id": user_id }),
-        )
-        .await?;
-    // The user's error reports live in the monitoring deployment, across a
-    // network boundary. Enqueued unconditionally: the handler no-ops when no
-    // collector is configured, and the job row is then a durable record that
-    // erasure was attempted.
-    job_queue
-        .enqueue_by_name(
-            txn,
-            crate::error_reporting::anonymize_user_job::JOB_NAME,
-            serde_json::json!({ "user_id": user_id }),
-        )
-        .await?;
-
     Ok(())
 }
 
@@ -142,11 +157,12 @@ mod tests {
     use chrono::Utc;
     use sea_orm::{ActiveModelTrait, EntityTrait, Set, TransactionTrait};
 
+    #[cfg(feature = "stripe")]
+    use crate::billing::{
+        jobs::delete_stripe_customer_job,
+        models::{stripe_subscription, subscription_status::SubscriptionStatus},
+    };
     use crate::{
-        billing::{
-            jobs::delete_stripe_customer_job,
-            models::{stripe_subscription, subscription_status::SubscriptionStatus},
-        },
         database::migrations::Migrator,
         job_queue::JobQueue,
         password::hash_password,
@@ -176,6 +192,7 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(feature = "stripe")]
     async fn insert_subscription(
         db: &sea_orm::DatabaseConnection,
         user_id: Uuid,
@@ -330,6 +347,7 @@ mod tests {
         assert!(queue.enqueued_jobs().unwrap().is_empty());
     }
 
+    #[cfg(feature = "stripe")]
     #[tokio::test]
     async fn purge_enqueues_stripe_cancel_when_subscription_exists() {
         let t = setup_test::<Migrator, _>(test_boot(no_router), no_fixtures).await;
@@ -366,6 +384,7 @@ mod tests {
         assert_eq!(customer_jobs[0].arguments["stripe_customer_id"], "cus_123");
     }
 
+    #[cfg(feature = "stripe")]
     #[tokio::test]
     async fn purge_cancels_every_active_subscription_not_just_the_newest() {
         let t = setup_test::<Migrator, _>(test_boot(no_router), no_fixtures).await;

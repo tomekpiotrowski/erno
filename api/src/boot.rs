@@ -8,14 +8,15 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tracing::{debug, trace};
 
+#[cfg(feature = "stripe")]
+use crate::billing::jobs::{
+    cancel_stripe_subscription_job::CancelStripeSubscriptionJob,
+    delete_stripe_customer_job::DeleteStripeCustomerJob,
+};
 use crate::{
     account::UserDataDeleter,
     app::{App, WebSocketRequestHandler},
     app_info::AppInfo,
-    billing::jobs::{
-        cancel_stripe_subscription_job::CancelStripeSubscriptionJob,
-        delete_stripe_customer_job::DeleteStripeCustomerJob,
-    },
     cli::{Cli, Commands},
     commands::{db, db_reset, migrate, routes, serve, users, version},
     config::Config,
@@ -303,8 +304,11 @@ where
     job_registry.register_job::<SendPasswordResetEmailJob<ExtraConfig>>();
     job_registry.register_job::<SendAlreadyRegisteredEmailJob<ExtraConfig>>();
     // Account-deletion cleanup jobs.
-    job_registry.register_job::<CancelStripeSubscriptionJob<ExtraConfig>>();
-    job_registry.register_job::<DeleteStripeCustomerJob<ExtraConfig>>();
+    #[cfg(feature = "stripe")]
+    {
+        job_registry.register_job::<CancelStripeSubscriptionJob<ExtraConfig>>();
+        job_registry.register_job::<DeleteStripeCustomerJob<ExtraConfig>>();
+    }
     job_registry.register_job::<DeleteUserFilesJob<ExtraConfig>>();
     job_registry
         .register_job::<crate::storage::delete_record_attachments_job::DeleteRecordAttachmentsJob<ExtraConfig>>();

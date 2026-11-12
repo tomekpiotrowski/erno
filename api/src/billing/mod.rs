@@ -1,4 +1,5 @@
 //! Docs: docs/src/content/docs/api/billing.md
+pub mod cache;
 pub mod extractor;
 pub mod handlers;
 pub mod jobs;

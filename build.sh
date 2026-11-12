@@ -66,6 +66,9 @@ run_test() {
     # (api/config/test.toml).
     step "Testing api"
     cargo test -p erno --all-features
+    # Without the optional `stripe` and `s3` features: what a lean application builds.
+    step "Testing api without optional features"
+    cargo test -p erno --no-default-features --features test-utils
     step "Testing cli"
     cargo test -p erno-cli
     ensure_node_modules app
@@ -78,6 +81,8 @@ run_check() {
     cargo fmt --all --check
     step "Running clippy"
     cargo clippy --workspace --all-features --all-targets -- -D warnings
+    step "Running clippy on api without optional features"
+    cargo clippy -p erno --no-default-features --features test-utils --all-targets -- -D warnings
 }
 
 run_fmt() {
