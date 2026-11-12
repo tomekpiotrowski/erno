@@ -382,15 +382,14 @@ impl TestUtils {
         self.job_queue.clear_scheduled_jobs();
     }
 
-    /// Execute a job directly in tests.
-    pub async fn execute_job<J: crate::jobs::Job>(
-        &self,
-        args: J::Arguments,
-    ) -> Result<(), crate::jobs::JobError>
-    where
-        J::Arguments: serde::Serialize + serde::de::DeserializeOwned,
-    {
-        let app = App {
+    /// An [`App`] on this test's transaction, for calling code that takes one
+    /// directly or for serving a router with changed configuration.
+    ///
+    /// It is a second `App`, not the one behind [`Self::server`]: it shares the
+    /// database connection, mailer and job queue, but changing its
+    /// configuration does not affect the server.
+    pub fn app(&self) -> App {
+        App {
             shutdown: crate::shutdown::Shutdown::never(),
             config: self.config.clone(),
             environment: self.environment,
@@ -411,7 +410,18 @@ impl TestUtils {
             error_reporter: crate::error_reporting::reporter::ErrorReporter::disabled(),
             skip_default_cors: false,
             websocket_request_handler: None,
-        };
+        }
+    }
+
+    /// Execute a job directly in tests.
+    pub async fn execute_job<J: crate::jobs::Job>(
+        &self,
+        args: J::Arguments,
+    ) -> Result<(), crate::jobs::JobError>
+    where
+        J::Arguments: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let app = self.app();
 
         J::execute(&app, args).await
     }

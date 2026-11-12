@@ -23,6 +23,23 @@ pub enum Commands {
     Version,
     /// List all application routes
     Routes,
+    /// User account commands
+    Users {
+        #[command(subcommand)]
+        action: UsersAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum UsersAction {
+    /// Create an account that can sign in straight away (its e-mail counts as verified)
+    Create {
+        /// E-mail address of the new account
+        email: String,
+        /// Password of at least 8 characters; one is generated and printed when omitted
+        #[arg(long)]
+        password: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -164,6 +181,41 @@ mod tests {
                 })
             })
         ));
+    }
+
+    #[test]
+    fn users_create_with_a_generated_password() {
+        let cli = parse(&["users", "create", "member@example.com"]).expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Users {
+                action: UsersAction::Create { email, password: None }
+            }) if email == "member@example.com"
+        ));
+    }
+
+    #[test]
+    fn users_create_with_a_given_password() {
+        let cli = parse(&[
+            "users",
+            "create",
+            "member@example.com",
+            "--password",
+            "secret123",
+        ])
+        .expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Users {
+                action: UsersAction::Create { email, password: Some(password) }
+            }) if email == "member@example.com" && password == "secret123"
+        ));
+    }
+
+    #[test]
+    fn users_create_needs_an_address() {
+        assert!(parse(&["users", "create"]).is_err());
+        assert!(parse(&["users"]).is_err());
     }
 
     #[test]

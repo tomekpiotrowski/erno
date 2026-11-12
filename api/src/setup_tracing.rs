@@ -15,7 +15,7 @@ pub fn setup_tracing_for_command(command: &Option<Commands>, tracing: &TracingCo
     let is_server = matches!(command, Some(Commands::Serve) | None);
     let default_level = match command {
         // CLI commands should have minimal log output for clean UX
-        Some(Commands::Db { .. }) => "warn",
+        Some(Commands::Db { .. } | Commands::Users { .. }) => "warn",
         Some(Commands::Version | Commands::GenerateJwtSecret | Commands::Routes) => "error", // Version, GenerateJwtSecret, and Routes should be very quiet
         // Server mode needs operational visibility
         Some(Commands::Serve) | None => tracing.log_level.as_str(),

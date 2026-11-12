@@ -4,4 +4,5 @@ pub mod generate_secret;
 pub mod migrate;
 pub mod routes;
 pub mod serve;
+pub mod users;
 pub mod version;

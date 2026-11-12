@@ -76,6 +76,14 @@ Also exported: `unverified_user`, `no_fixtures`.
 | `enqueued_jobs()` / `enqueued_jobs_of_type` | Mock job queue |
 | `execute_job::<J>(args)` | Run a job against the test DB |
 
+`test.app()` gives a second `App` on the same transaction, for calling code that takes an `App` directly, or for serving a router with changed configuration:
+
+```rust
+let mut app = test.app();
+app.config.auth.registration = Registration::Closed;
+let server = TestServer::new(router(app, my_router)).unwrap();
+```
+
 ## `erno test`
 
 From the project root (or any subdirectory):

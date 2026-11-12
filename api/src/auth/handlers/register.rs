@@ -6,6 +6,7 @@ use validator::Validate;
 use crate::{
     api::validated_json::ValidatedJson,
     app::App,
+    config::Registration,
     database::models::user,
     jobs::{
         send_already_registered_email_job::{
@@ -37,6 +38,16 @@ pub async fn register<ExtraConfig>(
 where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
+    if app.config.auth.registration == Registration::Closed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(RegisterResponse {
+                message: "Registration is closed",
+            }),
+        )
+            .into_response();
+    }
+
     let password_hash = match hash_password(&body.password) {
         Ok(h) => h,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -228,5 +239,79 @@ mod tests {
             1
         );
         assert_eq!(t.enqueued_jobs_of_type("send_verification_email").len(), 0);
+    }
+
+    mod closed_registration {
+        use axum::Router;
+        use axum_test::TestServer;
+        use sea_orm::{EntityTrait, PaginatorTrait};
+        use serde_json::{json, Value};
+
+        use crate::app::App;
+        use crate::config::Registration;
+        use crate::database::migrations::Migrator;
+        use crate::database::models::user::Entity as User;
+        use crate::router::router;
+        use crate::tests::{no_fixtures, setup_test, test_boot, verified_user, TestUtils};
+
+        fn empty_router(_app: App) -> Router {
+            Router::new()
+        }
+
+        /// A server whose configuration has registration closed, on the test's transaction.
+        async fn closed() -> (TestUtils, TestServer) {
+            let test = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+            let mut app = test.app();
+            app.config.auth.registration = Registration::Closed;
+            let server = TestServer::new(router(app, empty_router)).expect("test server");
+            (test, server)
+        }
+
+        #[tokio::test]
+        async fn register_is_refused_and_creates_nothing() {
+            let (test, server) = closed().await;
+            let before = User::find().count(&test.db).await.unwrap();
+
+            let response = server
+                .post("/api/auth/register")
+                .json(&json!({ "email": "user@example.com", "password": "password123" }))
+                .await;
+
+            assert_eq!(response.status_code(), 403);
+            assert_eq!(
+                response.json::<Value>(),
+                json!({ "message": "Registration is closed" })
+            );
+            assert_eq!(User::find().count(&test.db).await.unwrap(), before);
+            assert!(test.enqueued_jobs().is_empty());
+        }
+
+        /// The refusal does not reveal whether an address already has an account.
+        #[tokio::test]
+        async fn register_is_refused_the_same_way_for_an_existing_account() {
+            let (test, server) = closed().await;
+            verified_user(&test.db, "member@example.com", "password123").await;
+
+            let response = server
+                .post("/api/auth/register")
+                .json(&json!({ "email": "member@example.com", "password": "password123" }))
+                .await;
+
+            assert_eq!(response.status_code(), 403);
+            assert!(test.enqueued_jobs().is_empty());
+        }
+
+        #[tokio::test]
+        async fn existing_accounts_still_sign_in() {
+            let (test, server) = closed().await;
+            verified_user(&test.db, "member@example.com", "password123").await;
+
+            let response = server
+                .post("/api/auth/login")
+                .json(&json!({ "email": "member@example.com", "password": "password123" }))
+                .await;
+
+            assert_eq!(response.status_code(), 200);
+        }
     }
 }

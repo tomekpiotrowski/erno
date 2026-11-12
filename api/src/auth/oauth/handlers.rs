@@ -19,7 +19,7 @@ use crate::{
 use super::{
     providers::{OauthProfile, OauthProvider},
     state::{sign_state, verify_state},
-    upsert::upsert_oauth_user,
+    upsert::{upsert_oauth_user, REGISTRATION_CLOSED},
 };
 
 /// `GET /api/auth/oauth/providers` — which social buttons the app should show.
@@ -186,6 +186,9 @@ where
 
     let user = match upsert_oauth_user(&app, provider, &profile).await {
         Ok(u) => u,
+        Err(e) if e == REGISTRATION_CLOSED => {
+            return redirect_app_error(&app, "registration_closed");
+        }
         Err(e) => {
             tracing::warn!("OAuth upsert failed: {e}");
             return redirect_app_error(&app, "upsert_failed");

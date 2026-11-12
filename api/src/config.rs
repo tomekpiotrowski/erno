@@ -169,6 +169,25 @@ pub struct AuthConfig {
     /// Social login providers. Absent or incomplete entries are treated as disabled.
     #[serde(default)]
     pub oauth: OauthConfig,
+    /// Who may create an account. Default: open.
+    #[serde(default)]
+    pub registration: Registration,
+}
+
+/// Who may create an account.
+///
+/// An application for a fixed set of people (a household, a team's internal
+/// tool) must not let whoever reaches it sign themselves up.
+///
+/// With `Closed`, the register endpoint and first-time social sign-in refuse;
+/// accounts are created with the `users create` command. Existing accounts
+/// keep signing in, including through a social identity already linked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Registration {
+    #[default]
+    Open,
+    Closed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

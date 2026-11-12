@@ -17,7 +17,7 @@ use crate::{
         delete_stripe_customer_job::DeleteStripeCustomerJob,
     },
     cli::{Cli, Commands},
-    commands::{db, db_reset, migrate, routes, serve, version},
+    commands::{db, db_reset, migrate, routes, serve, users, version},
     config::Config,
     environment::Environment,
     jobs::{
@@ -382,6 +382,9 @@ pub async fn handle_command<AppMigrator: MigratorTrait + 'static, ExtraConfig>(
         }
         Some(Commands::Routes) => {
             routes::handle_routes_command::<ExtraConfig>(config, app_router).await;
+        }
+        Some(Commands::Users { action }) => {
+            users::handle_users_command(&config, action).await;
         }
         Some(Commands::Serve) | None => {
             serve::handle_serve_command::<AppMigrator, ExtraConfig>(

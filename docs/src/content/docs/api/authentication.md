@@ -25,6 +25,26 @@ Generate a suitable secret:
 cargo run -- generate-jwt-secret
 ```
 
+### Closed registration
+
+By default anyone can create an account. An application for a fixed set of people sets:
+
+```toml
+[auth]
+registration = "closed"   # default: "open"
+```
+
+With registration closed, `POST /auth/register` answers `403`, and a social sign-in that matches no existing account is redirected back with `error=registration_closed`. Existing accounts keep signing in, including through a social identity that is already linked or whose verified e-mail matches an account.
+
+Accounts are then made by the operator:
+
+```sh
+my-app users create member@example.com                      # prints a generated password once
+my-app users create member@example.com --password 's3cret-enough'
+```
+
+The account's e-mail counts as verified and no message is sent. The command works whatever the registration setting, so it is also the way to make a deployment's first account.
+
 ## Protecting routes
 
 Add `CurrentUser` as an extractor to any handler that requires authentication. Erno validates the `Authorization: Bearer <token>` header, looks up the user in the database, and rejects the request with `401 Unauthorized` if anything fails.
