@@ -2,7 +2,9 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use futures_util::future::BoxFuture;
 use sea_orm::DatabaseConnection;
+use serde_json::Value;
 use std::sync::Arc;
 
 use crate::{
@@ -17,11 +19,28 @@ use crate::{
     mailer::Mailer,
     metrics::{collector::CollectorRegistry, PrometheusHandle},
     rate_limiting::RateLimitState,
+    share::principal::Principal,
     storage::FileStorage,
     sync::queue::SyncQueue,
     sync::registry::SyncRegistry,
     websocket::connections::Connections,
 };
+
+/// Answers `application` requests that browsers send over the WebSocket.
+///
+/// Some commands belong on the open socket rather than in an HTTP endpoint:
+/// they are answered in order, on the connection that already carries the
+/// live updates the command will cause.
+///
+/// Receives the `App`, the principal of the asking connection (an anonymous
+/// share-link visitor has no user — check before acting), and the request
+/// body. `Ok(value)` is sent back as an `application` response, `Err(text)`
+/// as an `error` response. Requests of one connection are handled one at a time.
+pub type WebSocketRequestHandler<ExtraConfig> = Arc<
+    dyn Fn(App<ExtraConfig>, Principal, Value) -> BoxFuture<'static, Result<Value, String>>
+        + Send
+        + Sync,
+>;
 
 #[derive(Clone)]
 pub struct App<ExtraConfig = ()> {
@@ -50,6 +69,8 @@ pub struct App<ExtraConfig = ()> {
     /// When true, [`crate::router::router`] does not attach its static CORS
     /// layer. Copied from [`crate::boot::BootConfig`].
     pub skip_default_cors: bool,
+    /// Answers `application` WebSocket requests; `None` refuses them.
+    pub websocket_request_handler: Option<WebSocketRequestHandler<ExtraConfig>>,
 }
 
 impl<ExtraConfig> App<ExtraConfig> {

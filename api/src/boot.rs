@@ -5,11 +5,12 @@ use clap::Parser as _;
 use config_rs::Config as ConfigRs;
 use sea_orm_migration::MigratorTrait;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use tracing::{debug, trace};
 
 use crate::{
     account::UserDataDeleter,
-    app::App,
+    app::{App, WebSocketRequestHandler},
     app_info::AppInfo,
     billing::jobs::{
         cancel_stripe_subscription_job::CancelStripeSubscriptionJob,
@@ -26,6 +27,7 @@ use crate::{
         send_verification_email_job::SendVerificationEmailJob,
     },
     setup_tracing::setup_tracing_for_command,
+    share::principal::Principal,
     storage::delete_user_files_job::DeleteUserFilesJob,
     sync::registry::SyncRegistry,
 };
@@ -95,6 +97,8 @@ pub struct BootConfig<ExtraConfig = ()> {
     pub post_serve: Option<PostServeHook>,
     /// Runs once the [`App`] exists, before serving; `Err` refuses to boot.
     pub start: Option<StartHook<ExtraConfig>>,
+    /// Answers `application` requests sent over the WebSocket.
+    pub websocket_request: Option<WebSocketRequestHandler<ExtraConfig>>,
 }
 
 impl<ExtraConfig> BootConfig<ExtraConfig> {
@@ -118,7 +122,22 @@ impl<ExtraConfig> BootConfig<ExtraConfig> {
             post_migrate: None,
             post_serve: None,
             start: None,
+            websocket_request: None,
         }
+    }
+
+    /// Answer `application` requests that browsers send over the WebSocket.
+    /// See [`WebSocketRequestHandler`].
+    #[must_use]
+    pub fn on_websocket_request<Handler, Answering>(mut self, handler: Handler) -> Self
+    where
+        Handler: Fn(App<ExtraConfig>, Principal, Value) -> Answering + Send + Sync + 'static,
+        Answering: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        self.websocket_request = Some(Arc::new(move |app, principal, request| {
+            Box::pin(handler(app, principal, request))
+        }));
+        self
     }
 
     /// Register work to start once the [`App`] exists. See [`StartHook`].
@@ -258,6 +277,7 @@ pub async fn boot<AppMigrator: MigratorTrait + 'static, ExtraConfig>(
         config.post_migrate,
         config.post_serve,
         config.start,
+        config.websocket_request,
     )
     .await;
 }
@@ -338,6 +358,7 @@ pub async fn handle_command<AppMigrator: MigratorTrait + 'static, ExtraConfig>(
     post_migrate: Option<PostMigrateHook>,
     post_serve: Option<PostServeHook>,
     start: Option<StartHook<ExtraConfig>>,
+    websocket_request: Option<WebSocketRequestHandler<ExtraConfig>>,
 ) where
     ExtraConfig: Clone + Default + DeserializeOwned + Send + Sync + 'static,
 {
@@ -378,6 +399,7 @@ pub async fn handle_command<AppMigrator: MigratorTrait + 'static, ExtraConfig>(
                 post_migrate,
                 post_serve,
                 start,
+                websocket_request,
             )
             .await;
         }

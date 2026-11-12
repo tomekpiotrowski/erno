@@ -13,7 +13,7 @@ use crate::app::App;
 use crate::auth::jwt;
 use crate::database::models::user;
 use crate::share::principal::{resolve_principal, resolve_share_token, Principal};
-use crate::websocket::connections::ShareTokenValidator;
+use crate::websocket::connections::{ApplicationRequestHandler, ShareTokenValidator};
 
 /// Query parameters for WebSocket authentication
 #[derive(Debug, Deserialize)]
@@ -113,9 +113,22 @@ where
         Box::pin(async move { resolve_share_token(&db, &raw_token).await.ok().flatten() })
     });
 
+    // The application's handler with this App bound in.
+    let application_handler = app.websocket_request_handler.clone().map(|handler| {
+        let app = app.clone();
+        let bound: ApplicationRequestHandler =
+            Arc::new(move |principal, request| handler(app.clone(), principal, request));
+        bound
+    });
+
     ws.on_upgrade(move |socket| async move {
         connections
-            .handle_socket(principal, socket, Some(share_validator))
+            .handle_socket(
+                principal,
+                socket,
+                Some(share_validator),
+                application_handler,
+            )
             .await;
     })
 }

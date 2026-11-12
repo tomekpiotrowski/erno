@@ -16,8 +16,12 @@ pub enum Request {
     UnsubscribeShare {
         share_id: Uuid,
     },
-    /// Application-specific requests
-    /// The Value should be an object with a "type" field for routing
+    /// A request for the application's own handler
+    /// ([`BootConfig::on_websocket_request`](crate::boot::BootConfig::on_websocket_request)).
+    ///
+    /// On the wire this is one JSON object: `"type": "application"` plus the
+    /// application's own keys. The handler receives the object without
+    /// `type`, so applications route on a key of their own (for example `name`).
     Application(Value),
 }
 
@@ -38,8 +42,8 @@ pub enum Response {
         entity_type: String,
         entity_id: Uuid,
     },
-    /// Application-specific responses
-    /// The Value should be an object with a "type" field for routing
+    /// The application handler's answer: a JSON object, sent with
+    /// `"type": "application"` added to its own keys.
     Application(Value),
 }
 
@@ -56,8 +60,9 @@ pub enum Broadcast {
     /// A share held by this connection was revoked; the client should drop
     /// any locally held data for it.
     ShareRevoked { share_id: Uuid },
-    /// Application-specific broadcasts
-    /// The Value should be an object with a "type" field for routing
+    /// A broadcast of the application's own, or a sync change event (which
+    /// carries an `entity_type` key). A JSON object, sent with
+    /// `"type": "application"` added to its own keys.
     Application(Value),
 }
 

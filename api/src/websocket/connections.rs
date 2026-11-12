@@ -16,7 +16,15 @@ use crate::websocket::message::{Broadcast, Message as WsMessage, Request, Respon
 pub type ConnectionId = Uuid;
 pub type UserId = Uuid;
 pub type ConnectionSender = mpsc::UnboundedSender<String>;
-pub type AppRequestHandler = Arc<dyn Fn(Value) -> Response + Send + Sync>;
+/// Answers one connection's `application` requests.
+///
+/// Built per connection by the WebSocket upgrade handler from the
+/// application's [`WebSocketRequestHandler`](crate::app::WebSocketRequestHandler),
+/// with the `App` already captured. Receives the connection's current
+/// principal and the request body; `Ok` becomes an `application` response,
+/// `Err` an `error` response.
+pub type ApplicationRequestHandler =
+    Arc<dyn Fn(Principal, Value) -> BoxFuture<'static, Result<Value, String>> + Send + Sync>;
 
 /// Validates a raw share link token (sent via the `subscribe-share` control
 /// message) and resolves it to an active share. Constructed by the WebSocket
@@ -35,8 +43,6 @@ pub struct Connections {
     // is mutated live on share grant/revoke/subscribe so push filtering always
     // reflects current access without reconnecting.
     connections: Arc<Mutex<HashMap<ConnectionId, ConnectionEntry>>>,
-    // Optional application-specific request handler
-    app_handler: Option<AppRequestHandler>,
 }
 
 impl Default for Connections {
@@ -50,20 +56,31 @@ impl Connections {
     pub fn new() -> Self {
         Self {
             connections: Arc::new(Mutex::new(HashMap::new())),
-            app_handler: None,
         }
     }
 
-    /// Create a new Connections manager with an application-specific request handler
-    #[must_use]
-    pub fn with_app_handler<F>(handler: F) -> Self
-    where
-        F: Fn(Value) -> Response + Send + Sync + 'static,
-    {
-        Self {
-            connections: Arc::new(Mutex::new(HashMap::new())),
-            app_handler: Some(Arc::new(handler)),
-        }
+    /// Send an `application` broadcast to all connections of one user.
+    ///
+    /// `payload` must be a JSON object and must not carry an `entity_type`
+    /// key: that key marks a sync change event on the client.
+    pub async fn broadcast_to_user(&self, user_id: UserId, payload: Value) {
+        self.send_to_user(user_id, application_broadcast(payload))
+            .await;
+    }
+
+    /// Send an `application` broadcast to all connections of authenticated users.
+    ///
+    /// Same payload rules as [`Self::broadcast_to_user`].
+    pub async fn broadcast_to_all(&self, payload: Value) {
+        self.send_to_all(application_broadcast(payload)).await;
+    }
+
+    /// The principal a connection currently holds, or `None` once it has closed.
+    async fn principal_of(&self, connection_id: ConnectionId) -> Option<Principal> {
+        let connections = self.connections.lock().await;
+        connections
+            .get(&connection_id)
+            .map(|entry| entry.principal.clone())
     }
 
     /// Send a message to all connections for a specific user
@@ -246,6 +263,7 @@ impl Connections {
         principal: Principal,
         socket: WebSocket,
         share_validator: Option<ShareTokenValidator>,
+        application_handler: Option<ApplicationRequestHandler>,
     ) {
         let user_label = principal
             .user
@@ -273,7 +291,6 @@ impl Connections {
 
         // Handle incoming messages
         let self_clone = self.clone();
-        let app_handler = self.app_handler.clone();
         let incoming_task = tokio::spawn(async move {
             // Sliding-window message rate limiter: max 20 messages per second per connection.
             // Exceeding this disconnects the client to prevent message-flood DDoS.
@@ -303,7 +320,7 @@ impl Connections {
                                 .handle_request(
                                     connection_id,
                                     request,
-                                    &app_handler,
+                                    &application_handler,
                                     &share_validator,
                                 )
                                 .await;
@@ -350,7 +367,7 @@ impl Connections {
         &self,
         connection_id: ConnectionId,
         request: Request,
-        app_handler: &Option<AppRequestHandler>,
+        application_handler: &Option<ApplicationRequestHandler>,
         share_validator: &Option<ShareTokenValidator>,
     ) -> Response {
         match request {
@@ -383,16 +400,32 @@ impl Connections {
                 Response::Ok
             }
             Request::Application(value) => {
-                if let Some(handler) = app_handler {
-                    handler(value)
-                } else {
-                    Response::Error {
+                let Some(handler) = application_handler else {
+                    return Response::Error {
                         error: "Application requests not supported".to_string(),
-                    }
+                    };
+                };
+                // The principal is read now, not at connect time: shares come
+                // and go while a connection is open.
+                let Some(principal) = self.principal_of(connection_id).await else {
+                    return Response::Error {
+                        error: "Connection closed".to_string(),
+                    };
+                };
+                match handler(principal, value).await {
+                    Ok(value) => Response::Application(value),
+                    Err(error) => Response::Error { error },
                 }
             }
         }
     }
+}
+
+fn application_broadcast(payload: Value) -> String {
+    serde_json::to_string(&WsMessage::Broadcast {
+        broadcast: Broadcast::Application(payload),
+    })
+    .expect("application broadcast serializes")
 }
 
 fn share_granted_message(share: &ActiveShare) -> String {
@@ -411,4 +444,241 @@ fn share_revoked_message(share_id: Uuid) -> String {
         broadcast: Broadcast::ShareRevoked { share_id },
     })
     .expect("share-revoked broadcast serializes")
+}
+
+#[cfg(test)]
+mod application_tests {
+    use std::sync::Arc;
+
+    use axum::Router;
+    use serde_json::{from_str, json, to_value, Value};
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+
+    use super::{ApplicationRequestHandler, ConnectionId, Connections};
+    use crate::app::App;
+    use crate::database::migrations::Migrator;
+    use crate::database::models::user;
+    use crate::share::principal::Principal;
+    use crate::tests::{no_fixtures, setup_test, test_boot, verified_user, TestUtils};
+    use crate::websocket::message::{Message, Request, Response};
+
+    fn empty_router(_app: App) -> Router {
+        Router::new()
+    }
+
+    /// Echoes the request back with the asking user's e-mail, or refuses.
+    fn echo() -> ApplicationRequestHandler {
+        Arc::new(|principal: Principal, request: Value| {
+            Box::pin(async move {
+                if request["name"] == "refuse" {
+                    return Err("refused".to_string());
+                }
+                let asked_by = principal.user.map(|user| user.email);
+                Ok(json!({ "echo": request, "asked_by": asked_by }))
+            })
+        })
+    }
+
+    struct Connected {
+        // Holds the test transaction open.
+        _test: TestUtils,
+        connections: Connections,
+        user: user::Model,
+        connection: ConnectionId,
+        receiver: UnboundedReceiver<String>,
+    }
+
+    async fn connected() -> Connected {
+        let test = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+        let user = verified_user(&test.db, "asker@example.com", "password123").await;
+        let connections = test.websocket_connections.clone();
+        let (sender, receiver) = unbounded_channel();
+        let connection = connections
+            .register_connection(Principal::from_user_model(user.clone()), sender)
+            .await;
+        Connected {
+            _test: test,
+            connections,
+            user,
+            connection,
+            receiver,
+        }
+    }
+
+    fn application_request(body: Value) -> Request {
+        Request::Application(body)
+    }
+
+    fn received(receiver: &mut UnboundedReceiver<String>) -> Vec<Value> {
+        let mut messages = Vec::new();
+        while let Ok(message) = receiver.try_recv() {
+            messages.push(from_str(&message).expect("message is JSON"));
+        }
+        messages
+    }
+
+    #[tokio::test]
+    async fn answers_with_the_handlers_value_and_the_current_principal() {
+        let connected = connected().await;
+
+        let response = connected
+            .connections
+            .handle_request(
+                connected.connection,
+                application_request(json!({ "name": "ping", "n": 1 })),
+                &Some(echo()),
+                &None,
+            )
+            .await;
+
+        assert_eq!(
+            to_value(response).unwrap(),
+            json!({
+                "type": "application",
+                "echo": { "name": "ping", "n": 1 },
+                "asked_by": "asker@example.com",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_handler_error_becomes_an_error_response() {
+        let connected = connected().await;
+
+        let response = connected
+            .connections
+            .handle_request(
+                connected.connection,
+                application_request(json!({ "name": "refuse" })),
+                &Some(echo()),
+                &None,
+            )
+            .await;
+
+        assert_eq!(
+            to_value(response).unwrap(),
+            json!({ "type": "error", "error": "refused" })
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_handler_application_requests_are_refused() {
+        let connected = connected().await;
+
+        let response = connected
+            .connections
+            .handle_request(
+                connected.connection,
+                application_request(json!({ "name": "ping" })),
+                &None,
+                &None,
+            )
+            .await;
+
+        assert_eq!(
+            to_value(response).unwrap(),
+            json!({ "type": "error", "error": "Application requests not supported" })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_is_refused_without_calling_the_handler() {
+        let connected = connected().await;
+        connected
+            .connections
+            .unregister_connection(connected.connection)
+            .await;
+
+        let response = connected
+            .connections
+            .handle_request(
+                connected.connection,
+                application_request(json!({ "name": "ping" })),
+                &Some(echo()),
+                &None,
+            )
+            .await;
+
+        assert_eq!(
+            to_value(response).unwrap(),
+            json!({ "type": "error", "error": "Connection closed" })
+        );
+    }
+
+    #[tokio::test]
+    async fn built_in_requests_do_not_reach_the_handler() {
+        let connected = connected().await;
+
+        let response = connected
+            .connections
+            .handle_request(connected.connection, Request::Version, &Some(echo()), &None)
+            .await;
+
+        assert!(matches!(response, Response::Version { .. }));
+    }
+
+    /// What the browser sends, and what the handler is given from it.
+    #[test]
+    fn an_application_request_arrives_without_the_envelope_type() {
+        let message: Message = from_str(
+            r#"{"type":"request","id":"7","request":{"type":"application","name":"ping","n":1}}"#,
+        )
+        .unwrap();
+
+        let Message::Request {
+            request: Request::Application(body),
+            id,
+        } = message
+        else {
+            panic!("not an application request");
+        };
+        assert_eq!(id, "7");
+        assert_eq!(body, json!({ "name": "ping", "n": 1 }));
+    }
+
+    #[tokio::test]
+    async fn broadcast_to_user_reaches_only_that_users_connections() {
+        let mut connected = connected().await;
+        let other = verified_user(&connected._test.db, "other@example.com", "password123").await;
+        let (other_sender, mut other_receiver) = unbounded_channel();
+        connected
+            .connections
+            .register_connection(Principal::from_user_model(other), other_sender)
+            .await;
+
+        connected
+            .connections
+            .broadcast_to_user(
+                connected.user.id,
+                json!({ "name": "mode", "mode": "night" }),
+            )
+            .await;
+
+        assert_eq!(
+            received(&mut connected.receiver),
+            vec![json!({
+                "type": "broadcast",
+                "broadcast": { "type": "application", "name": "mode", "mode": "night" },
+            })]
+        );
+        assert!(received(&mut other_receiver).is_empty());
+    }
+
+    #[tokio::test]
+    async fn broadcast_to_all_skips_anonymous_connections() {
+        let mut connected = connected().await;
+        let (anonymous_sender, mut anonymous_receiver) = unbounded_channel();
+        connected
+            .connections
+            .register_connection(Principal::default(), anonymous_sender)
+            .await;
+
+        connected
+            .connections
+            .broadcast_to_all(json!({ "name": "tick" }))
+            .await;
+
+        assert_eq!(received(&mut connected.receiver).len(), 1);
+        assert!(received(&mut anonymous_receiver).is_empty());
+    }
 }

@@ -1,6 +1,6 @@
 import { Inject, Injectable, OnDestroy } from '@angular/core';
-import { BehaviorSubject, Observable, Subject, Subscription, firstValueFrom } from 'rxjs';
-import { distinctUntilChanged } from 'rxjs/operators';
+import { BehaviorSubject, Observable, Subject, Subscription, defer, firstValueFrom, from } from 'rxjs';
+import { distinctUntilChanged, map } from 'rxjs/operators';
 import { webSocket, WebSocketSubject } from 'rxjs/webSocket';
 import { ERNO_CONFIG, ErnoConfig } from '../erno.config';
 import { ErnoAuthService, jwtAccessTokenExpired } from '../auth/erno-auth.service';
@@ -32,6 +32,11 @@ export interface ShareSubscription {
   entity_id: string;
 }
 
+/** A request or broadcast of the application's own: a JSON object with the application's keys. */
+export type ApplicationMessage = Record<string, unknown>;
+
+type WsResponse = Record<string, unknown> & { type: string };
+
 /**
  * Wire format of backend WebSocket messages (serde internally tagged).
  *
@@ -56,9 +61,10 @@ export class ErnoRealtimeService implements OnDestroy {
   private socketSub: Subscription | null = null;
   private syncEvents$ = new Subject<SyncPushEvent>();
   private shareEventsSubject$ = new Subject<ShareEvent>();
+  private applicationBroadcastsSubject$ = new Subject<ApplicationMessage>();
   private pendingRequests = new Map<
     string,
-    { resolve: (response: Record<string, unknown> & { type: string }) => void }
+    { resolve: (response: WsResponse) => void; reject: (error: Error) => void }
   >();
   private requestCounter = 0;
 
@@ -114,6 +120,38 @@ export class ErnoRealtimeService implements OnDestroy {
   }
 
   /**
+   * Broadcasts of the application's own, sent by the backend with
+   * `broadcast_to_user` / `broadcast_to_all`. Sync change events are not
+   * included; they arrive on `events$`.
+   */
+  get applicationBroadcasts$(): Observable<ApplicationMessage> {
+    return this.applicationBroadcastsSubject$.asObservable();
+  }
+
+  /**
+   * Send a request to the application's own WebSocket handler on the backend
+   * (`BootConfig::on_websocket_request`).
+   *
+   * Nothing is sent until the returned observable is subscribed. It emits the
+   * handler's answer once and completes. It errors when the socket is not
+   * open, when the socket closes before the answer arrives, and when the
+   * backend answers with an error (the error's message is the backend's text).
+   *
+   * `body` must not contain a `type` key: the envelope uses it.
+   */
+  applicationRequest(body: ApplicationMessage): Observable<ApplicationMessage> {
+    return defer(() => from(this.request({ ...body, type: 'application' }))).pipe(
+      map(response => {
+        if (response.type !== 'application') {
+          throw new Error((response['error'] as string) ?? 'Request failed');
+        }
+        const { type: _type, ...answer } = response;
+        return answer;
+      }),
+    );
+  }
+
+  /**
    * Connect with the JWT when logged in, anonymously otherwise.
    *
    * Anonymous connections receive nothing until a share is attached via
@@ -157,15 +195,13 @@ export class ErnoRealtimeService implements OnDestroy {
     await this.request({ type: 'unsubscribe-share', share_id: shareId });
   }
 
-  private request(
-    request: Record<string, unknown>,
-  ): Promise<Record<string, unknown> & { type: string }> {
+  private request(request: Record<string, unknown>): Promise<WsResponse> {
     if (!this.socket$) {
       return Promise.reject(new Error('Not connected'));
     }
     const id = `req-${++this.requestCounter}-${Date.now()}`;
-    const promise = new Promise<Record<string, unknown> & { type: string }>(resolve => {
-      this.pendingRequests.set(id, { resolve });
+    const promise = new Promise<WsResponse>((resolve, reject) => {
+      this.pendingRequests.set(id, { resolve, reject });
     });
     this.socket$.next({ type: 'request', id, request });
     return promise;
@@ -191,6 +227,12 @@ export class ErnoRealtimeService implements OnDestroy {
       return;
     }
 
+    if (broadcast.type === 'application' && !broadcast['entity_type']) {
+      const { type: _type, ...message } = broadcast;
+      this.applicationBroadcastsSubject$.next(message);
+      return;
+    }
+
     if (broadcast.type === 'application' && broadcast['entity_type']) {
       const snapshot = broadcast['snapshot'] as { deleted_at?: string | null } | null;
       this.syncEvents$.next({
@@ -208,6 +250,7 @@ export class ErnoRealtimeService implements OnDestroy {
     this.lifecycleSubs.unsubscribe();
     this.syncEvents$.complete();
     this.shareEventsSubject$.complete();
+    this.applicationBroadcastsSubject$.complete();
     this.connectedSubject$.complete();
   }
 
@@ -269,9 +312,19 @@ export class ErnoRealtimeService implements OnDestroy {
     });
   }
 
+  /** An answer cannot arrive on a socket that is gone; fail the waiting callers. */
+  private failPendingRequests(): void {
+    const pending = [...this.pendingRequests.values()];
+    this.pendingRequests.clear();
+    for (const { reject } of pending) {
+      reject(new Error('Connection closed'));
+    }
+  }
+
   private handleSocketClosed(): void {
     this.socket$ = null;
     this.socketSub = null;
+    this.failPendingRequests();
     this.connectedSubject$.next(false);
     if (this.shouldBeConnected && !this.suspended) {
       this.scheduleReconnect();
@@ -324,6 +377,7 @@ export class ErnoRealtimeService implements OnDestroy {
     this.socketSub?.unsubscribe();
     this.socketSub = null;
     this.socket$ = null;
+    this.failPendingRequests();
     // Unsubscribing never fires closeObserver, so report the drop here.
     this.connectedSubject$.next(false);
   }

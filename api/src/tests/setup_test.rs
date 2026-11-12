@@ -262,6 +262,7 @@ where
         // covered by unit tests and by the monitoring crate's request tests.
         error_reporter: crate::error_reporting::reporter::ErrorReporter::disabled(),
         skip_default_cors: boot.skip_default_cors,
+        websocket_request_handler: boot.websocket_request,
     };
 
     if let Some(start) = boot.start {
@@ -409,6 +410,7 @@ impl TestUtils {
             user_data_deleter: None,
             error_reporter: crate::error_reporting::reporter::ErrorReporter::disabled(),
             skip_default_cors: false,
+            websocket_request_handler: None,
         };
 
         J::execute(&app, args).await

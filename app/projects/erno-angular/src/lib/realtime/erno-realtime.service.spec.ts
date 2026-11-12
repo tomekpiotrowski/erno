@@ -1,6 +1,6 @@
 import { Injectable } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { of, Subject } from 'rxjs';
+import { firstValueFrom, of, Subject } from 'rxjs';
 import type { WebSocketSubject } from 'rxjs/webSocket';
 import { ERNO_CONFIG } from '../erno.config';
 import { ErnoAuthService } from '../auth/erno-auth.service';
@@ -231,6 +231,140 @@ describe('ErnoRealtimeService', () => {
     service.openLatest();
 
     expect(seen).toEqual([false, true, false, true]);
+  });
+
+  describe('application requests', () => {
+    /** Requests the service has written to the socket so far. */
+    function sentRequests(): { id: string; request: Record<string, unknown> }[] {
+      return sent.filter((m) => m['type'] === 'request') as never;
+    }
+
+    let sent: Record<string, unknown>[];
+
+    beforeEach(() => {
+      sent = [];
+      service.connect();
+      service.latest!.subscribe((m) => sent.push(m as Record<string, unknown>));
+    });
+
+    function answer(response: Record<string, unknown>, index = 0): void {
+      service.latest!.next({ type: 'response', id: sentRequests()[index].id, response });
+    }
+
+    it('sends nothing until subscribed', () => {
+      service.applicationRequest({ name: 'ping' });
+
+      expect(sentRequests()).toEqual([]);
+    });
+
+    it('sends the body inside an application request', () => {
+      // Never answered: the request fails when the service is destroyed.
+      service.applicationRequest({ name: 'set-mode', mode: 'night' }).subscribe({ error: () => {} });
+
+      expect(sentRequests().map((m) => m.request)).toEqual([
+        { type: 'application', name: 'set-mode', mode: 'night' },
+      ]);
+    });
+
+    it('emits the answer without the envelope type, then completes', async () => {
+      const answered = firstValueFrom(service.applicationRequest({ name: 'ping' }));
+
+      answer({ type: 'application', pong: true });
+
+      await expect(answered).resolves.toEqual({ pong: true });
+    });
+
+    it('matches answers to requests by id, whatever order they arrive in', async () => {
+      const first = firstValueFrom(service.applicationRequest({ name: 'first' }));
+      const second = firstValueFrom(service.applicationRequest({ name: 'second' }));
+
+      answer({ type: 'application', for: 'second' }, 1);
+      answer({ type: 'application', for: 'first' }, 0);
+
+      await expect(first).resolves.toEqual({ for: 'first' });
+      await expect(second).resolves.toEqual({ for: 'second' });
+    });
+
+    it('errors with the backend text when the backend answers with an error', async () => {
+      const answered = firstValueFrom(service.applicationRequest({ name: 'ping' }));
+
+      answer({ type: 'error', error: 'refused' });
+
+      await expect(answered).rejects.toThrow('refused');
+    });
+
+    it('errors when the socket is not open', async () => {
+      service.disconnect();
+
+      const answered = firstValueFrom(service.applicationRequest({ name: 'ping' }));
+
+      await expect(answered).rejects.toThrow('Not connected');
+    });
+
+    it('errors a waiting request when the server closes the socket', async () => {
+      const answered = firstValueFrom(service.applicationRequest({ name: 'ping' }));
+
+      service.latest!.complete();
+
+      await expect(answered).rejects.toThrow('Connection closed');
+    });
+
+    it('errors a waiting request when the socket is torn down', async () => {
+      const answered = firstValueFrom(service.applicationRequest({ name: 'ping' }));
+
+      appState.notifyStateChange('background');
+
+      await expect(answered).rejects.toThrow('Connection closed');
+    });
+  });
+
+  describe('application broadcasts', () => {
+    let received: Record<string, unknown>[];
+    let syncEvents: SyncPushEvent[];
+
+    beforeEach(() => {
+      received = [];
+      syncEvents = [];
+      service.applicationBroadcasts$.subscribe((m) => received.push(m));
+      service.events$.subscribe((e) => syncEvents.push(e));
+      service.connect();
+    });
+
+    it('emits an application broadcast without the envelope type', () => {
+      service.latest!.next({
+        type: 'broadcast',
+        broadcast: { type: 'application', name: 'mode', mode: 'night' },
+      });
+
+      expect(received).toEqual([{ name: 'mode', mode: 'night' }]);
+      expect(syncEvents).toEqual([]);
+    });
+
+    it('leaves sync change events to events$', () => {
+      service.latest!.next({
+        type: 'broadcast',
+        broadcast: {
+          type: 'application',
+          entity_type: 'todo',
+          entity_id: '1',
+          sync_seq: 5,
+          operation: 'update',
+          snapshot: null,
+        },
+      });
+
+      expect(received).toEqual([]);
+      expect(syncEvents.length).toBe(1);
+    });
+
+    it('ignores share notifications', () => {
+      service.latest!.next({
+        type: 'broadcast',
+        broadcast: { type: 'share-revoked', share_id: 's1' },
+      });
+
+      expect(received).toEqual([]);
+    });
   });
 });
 

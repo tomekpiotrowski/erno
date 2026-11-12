@@ -11,7 +11,7 @@ use tracing::{error, info};
 
 use crate::{
     api::health_checks::ok,
-    app::App,
+    app::{App, WebSocketRequestHandler},
     auth::jwt::validate_jwt_secret,
     boot::StartHook,
     config::Config,
@@ -44,6 +44,7 @@ pub async fn handle_serve_command<AppMigrator: MigratorTrait + 'static, ExtraCon
     post_migrate: Option<crate::boot::PostMigrateHook>,
     post_serve: Option<crate::boot::PostServeHook>,
     start: Option<StartHook<ExtraConfig>>,
+    websocket_request_handler: Option<WebSocketRequestHandler<ExtraConfig>>,
 ) where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
@@ -226,6 +227,7 @@ pub async fn handle_serve_command<AppMigrator: MigratorTrait + 'static, ExtraCon
         user_data_deleter,
         error_reporter,
         skip_default_cors,
+        websocket_request_handler,
     };
 
     // The application's own long-running work. Before the workers and the

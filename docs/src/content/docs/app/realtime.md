@@ -77,6 +77,28 @@ ngOnInit() {
 
 `@capacitor/app` is an **optional** peer dependency — the `erno new` scaffold installs it for native apps, and web-only consumers need not add it.
 
+## Requests and broadcasts of your own
+
+`ErnoRealtimeService` also carries your application's own messages over the same socket.
+
+```typescript
+// Ask the backend handler registered with `on_websocket_request`.
+this.realtime.applicationRequest({ name: 'set-mode', mode: 'night' }).subscribe({
+  next: answer => console.log(answer),
+  error: err => console.warn(err.message),
+});
+
+// Receive what the backend sends with `broadcast_to_user` / `broadcast_to_all`.
+this.realtime.applicationBroadcasts$.subscribe(message => console.log(message));
+```
+
+| Member | Description |
+|--------|-------------|
+| `applicationRequest(body)` | Cold observable: sends on subscribe, emits the answer once, completes. Errors when the socket is not open, when it closes before the answer, or when the backend answers with an error (the message is the backend's text). `body` must not contain `type`. |
+| `applicationBroadcasts$` | Application broadcasts, without sync change events (those arrive on `events$`). |
+
+A share request (`subscribeShare`, `unsubscribeShare`) waiting for its answer is rejected the same way when the socket closes.
+
 ## Network
 
 `ErnoNetworkService` reports whether the device currently has a network path (`connected`). On native platforms it wraps the optional `@capacitor/network` peer; everywhere else it uses `navigator.onLine` and the browser `online` / `offline` events.

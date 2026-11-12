@@ -278,6 +278,7 @@ mod tests {
             user_data_deleter: None,
             error_reporter: crate::error_reporting::reporter::ErrorReporter::disabled(),
             skip_default_cors: false,
+            websocket_request_handler: None,
         };
 
         send_html_email(&app, "outbox@example.com", "Hello", "<p>Hi</p>".into())

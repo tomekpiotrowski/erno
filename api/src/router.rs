@@ -328,6 +328,7 @@ mod dev_inbox_tests {
             user_data_deleter: None,
             error_reporter: crate::error_reporting::reporter::ErrorReporter::disabled(),
             skip_default_cors: false,
+            websocket_request_handler: None,
         };
         let server = TestServer::new(router(app, empty_router)).expect("test server");
         assert_eq!(server.get("/dev/emails").await.status_code(), 404);
@@ -365,6 +366,7 @@ mod dev_inbox_tests {
             user_data_deleter: None,
             error_reporter: crate::error_reporting::reporter::ErrorReporter::disabled(),
             skip_default_cors: false,
+            websocket_request_handler: None,
         };
         let server = TestServer::new(router(app, empty_router)).expect("test server");
         assert_eq!(server.get("/dev/jobs").await.status_code(), 200);
