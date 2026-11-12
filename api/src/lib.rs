@@ -42,6 +42,7 @@ pub mod storage;
 pub mod sync;
 pub mod token;
 pub mod tracing_otel;
+pub mod web_app;
 pub mod websocket;
 
 #[cfg(any(test, feature = "test-utils"))]

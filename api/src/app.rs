@@ -23,6 +23,7 @@ use crate::{
     storage::FileStorage,
     sync::queue::SyncQueue,
     sync::registry::SyncRegistry,
+    web_app::WebAssets,
     websocket::connections::Connections,
 };
 
@@ -71,6 +72,8 @@ pub struct App<ExtraConfig = ()> {
     pub skip_default_cors: bool,
     /// Answers `application` WebSocket requests; `None` refuses them.
     pub websocket_request_handler: Option<WebSocketRequestHandler<ExtraConfig>>,
+    /// The browser application served from this origin; `None` serves none.
+    pub web_app: Option<Arc<dyn WebAssets>>,
 }
 
 impl<ExtraConfig> App<ExtraConfig> {

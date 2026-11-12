@@ -263,6 +263,7 @@ where
         error_reporter: crate::error_reporting::reporter::ErrorReporter::disabled(),
         skip_default_cors: boot.skip_default_cors,
         websocket_request_handler: boot.websocket_request,
+        web_app: boot.web_app,
     };
 
     if let Some(start) = boot.start {
@@ -410,6 +411,7 @@ impl TestUtils {
             error_reporter: crate::error_reporting::reporter::ErrorReporter::disabled(),
             skip_default_cors: false,
             websocket_request_handler: None,
+            web_app: None,
         }
     }
 

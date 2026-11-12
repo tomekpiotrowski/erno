@@ -30,6 +30,7 @@ use crate::{
     share::principal::Principal,
     storage::delete_user_files_job::DeleteUserFilesJob,
     sync::registry::SyncRegistry,
+    web_app::WebAssets,
 };
 use std::sync::Arc;
 
@@ -99,6 +100,8 @@ pub struct BootConfig<ExtraConfig = ()> {
     pub start: Option<StartHook<ExtraConfig>>,
     /// Answers `application` requests sent over the WebSocket.
     pub websocket_request: Option<WebSocketRequestHandler<ExtraConfig>>,
+    /// The browser application to serve from this origin.
+    pub web_app: Option<Arc<dyn WebAssets>>,
 }
 
 impl<ExtraConfig> BootConfig<ExtraConfig> {
@@ -123,7 +126,16 @@ impl<ExtraConfig> BootConfig<ExtraConfig> {
             post_serve: None,
             start: None,
             websocket_request: None,
+            web_app: None,
         }
+    }
+
+    /// Serve the browser application from this origin: every request that
+    /// matches no route is answered from `assets`. See [`WebAssets`].
+    #[must_use]
+    pub fn with_web_app(mut self, assets: impl WebAssets) -> Self {
+        self.web_app = Some(Arc::new(assets));
+        self
     }
 
     /// Answer `application` requests that browsers send over the WebSocket.
@@ -278,6 +290,7 @@ pub async fn boot<AppMigrator: MigratorTrait + 'static, ExtraConfig>(
         config.post_serve,
         config.start,
         config.websocket_request,
+        config.web_app,
     )
     .await;
 }
@@ -359,6 +372,7 @@ pub async fn handle_command<AppMigrator: MigratorTrait + 'static, ExtraConfig>(
     post_serve: Option<PostServeHook>,
     start: Option<StartHook<ExtraConfig>>,
     websocket_request: Option<WebSocketRequestHandler<ExtraConfig>>,
+    web_app: Option<Arc<dyn WebAssets>>,
 ) where
     ExtraConfig: Clone + Default + DeserializeOwned + Send + Sync + 'static,
 {
@@ -403,6 +417,7 @@ pub async fn handle_command<AppMigrator: MigratorTrait + 'static, ExtraConfig>(
                 post_serve,
                 start,
                 websocket_request,
+                web_app,
             )
             .await;
         }

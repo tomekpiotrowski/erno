@@ -1,5 +1,10 @@
 use axum::{
-    extract::Request, http::HeaderValue, middleware::Next, response::Response, routing::get, Router,
+    extract::Request,
+    http::{HeaderValue, Method, Uri},
+    middleware::Next,
+    response::Response,
+    routing::get,
+    Router,
 };
 use tower_http::cors::CorsLayer;
 
@@ -14,6 +19,7 @@ use crate::{
     metrics::{self, http::metrics_middleware, MetricsEndpointState},
     rate_limiting::action::RateLimitAction,
     rate_limiting::middleware::{rate_limit_middleware, RateLimitActionExt},
+    web_app::serve,
     websocket::auth::authenticated_ws_handler,
 };
 
@@ -65,6 +71,7 @@ where
     let traces_enabled = app.config.tracing.otel.traces_enabled();
     let cors_origins: Vec<HeaderValue> = cors_origin_list(&app.config.cors.allowed_origins);
     let skip_default_cors = app.skip_default_cors;
+    let web_app = app.web_app.clone();
     let metrics_state = MetricsEndpointState {
         handle: app.prometheus_handle.clone(),
         auth_token: app.config.metrics.auth_token.clone(),
@@ -131,6 +138,11 @@ where
     }
     if expose_dev_inbox {
         base = base.merge(dev::router::email_router(app_for_dev));
+    }
+
+    // Whatever matched no route above belongs to the browser application.
+    if let Some(assets) = web_app {
+        base = base.fallback(move |method: Method, uri: Uri| serve(assets.clone(), method, uri));
     }
 
     if !skip_default_cors && !cors_origins.is_empty() {
@@ -329,6 +341,7 @@ mod dev_inbox_tests {
             error_reporter: crate::error_reporting::reporter::ErrorReporter::disabled(),
             skip_default_cors: false,
             websocket_request_handler: None,
+            web_app: None,
         };
         let server = TestServer::new(router(app, empty_router)).expect("test server");
         assert_eq!(server.get("/dev/emails").await.status_code(), 404);
@@ -367,6 +380,7 @@ mod dev_inbox_tests {
             error_reporter: crate::error_reporting::reporter::ErrorReporter::disabled(),
             skip_default_cors: false,
             websocket_request_handler: None,
+            web_app: None,
         };
         let server = TestServer::new(router(app, empty_router)).expect("test server");
         assert_eq!(server.get("/dev/jobs").await.status_code(), 200);

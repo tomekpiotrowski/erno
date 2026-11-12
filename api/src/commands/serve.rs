@@ -24,6 +24,7 @@ use crate::{
     metrics,
     router::router,
     sync::registry::SyncRegistry,
+    web_app::WebAssets,
     websocket::connections::Connections,
 };
 
@@ -45,6 +46,7 @@ pub async fn handle_serve_command<AppMigrator: MigratorTrait + 'static, ExtraCon
     post_serve: Option<crate::boot::PostServeHook>,
     start: Option<StartHook<ExtraConfig>>,
     websocket_request_handler: Option<WebSocketRequestHandler<ExtraConfig>>,
+    web_app: Option<Arc<dyn WebAssets>>,
 ) where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
@@ -228,6 +230,7 @@ pub async fn handle_serve_command<AppMigrator: MigratorTrait + 'static, ExtraCon
         error_reporter,
         skip_default_cors,
         websocket_request_handler,
+        web_app,
     };
 
     // The application's own long-running work. Before the workers and the

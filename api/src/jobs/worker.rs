@@ -603,6 +603,7 @@ mod tests {
             error_reporter: crate::error_reporting::reporter::ErrorReporter::disabled(),
             skip_default_cors: false,
             websocket_request_handler: None,
+            web_app: None,
         }
     }
 

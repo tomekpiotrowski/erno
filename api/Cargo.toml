@@ -65,6 +65,7 @@ reqwest = { workspace = true }
 axum-test = { workspace = true, optional = true }
 lets_expect = { workspace = true, optional = true }
 metrics = "0.24"
+mime_guess = "2"
 metrics-exporter-prometheus = "0.16"
 opentelemetry-proto = { version = "0.31", default-features = false, features = ["gen-tonic-messages", "metrics", "with-serde"] }
 prost = "0.14"
