@@ -1,4 +1,4 @@
-use std::{env, str::FromStr as _};
+use std::{env, future::Future, pin::Pin, str::FromStr as _};
 
 use axum::Router;
 use clap::Parser as _;
@@ -58,6 +58,24 @@ pub type PostMigrateHook = Arc<
 pub type PostServeHook =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
+/// Start long-running work of the application's own, once everything it could need exists.
+///
+/// An application that keeps connections open for its whole life (to devices,
+/// to another service's event stream) needs somewhere to start them that has
+/// the database, the WebSocket connections and the job queue at hand, and that
+/// can refuse the boot when a required connection cannot be set up.
+///
+/// The hook receives the finished [`App`] after migrations and before the
+/// server accepts requests. It should spawn its tasks and return; an `Err`
+/// refuses the boot. Spawned tasks stop cleanly by watching `app.shutdown`.
+/// Request tests run the hook too (see `setup_test`), so a hook that must not
+/// run there checks `app.environment`.
+pub type StartHook<ExtraConfig> = Arc<
+    dyn Fn(App<ExtraConfig>) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub struct BootConfig<ExtraConfig = ()> {
     pub app_info: AppInfo,
     pub app_router: fn(App<ExtraConfig>) -> Router,
@@ -75,6 +93,8 @@ pub struct BootConfig<ExtraConfig = ()> {
     pub post_migrate: Option<PostMigrateHook>,
     /// Runs after the server has stopped, inside the drain window.
     pub post_serve: Option<PostServeHook>,
+    /// Runs once the [`App`] exists, before serving; `Err` refuses to boot.
+    pub start: Option<StartHook<ExtraConfig>>,
 }
 
 impl<ExtraConfig> BootConfig<ExtraConfig> {
@@ -97,7 +117,19 @@ impl<ExtraConfig> BootConfig<ExtraConfig> {
             skip_default_cors: false,
             post_migrate: None,
             post_serve: None,
+            start: None,
         }
+    }
+
+    /// Register work to start once the [`App`] exists. See [`StartHook`].
+    #[must_use]
+    pub fn on_start<Hook, Starting>(mut self, hook: Hook) -> Self
+    where
+        Hook: Fn(App<ExtraConfig>) -> Starting + Send + Sync + 'static,
+        Starting: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        self.start = Some(Arc::new(move |app| Box::pin(hook(app))));
+        self
     }
 
     /// Register work to run after migrations, before serving. See
@@ -225,6 +257,7 @@ pub async fn boot<AppMigrator: MigratorTrait + 'static, ExtraConfig>(
         config.skip_default_cors,
         config.post_migrate,
         config.post_serve,
+        config.start,
     )
     .await;
 }
@@ -304,6 +337,7 @@ pub async fn handle_command<AppMigrator: MigratorTrait + 'static, ExtraConfig>(
     skip_default_cors: bool,
     post_migrate: Option<PostMigrateHook>,
     post_serve: Option<PostServeHook>,
+    start: Option<StartHook<ExtraConfig>>,
 ) where
     ExtraConfig: Clone + Default + DeserializeOwned + Send + Sync + 'static,
 {
@@ -343,8 +377,68 @@ pub async fn handle_command<AppMigrator: MigratorTrait + 'static, ExtraConfig>(
                 skip_default_cors,
                 post_migrate,
                 post_serve,
+                start,
             )
             .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod start_hook_tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::Router;
+    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+
+    use crate::app::App;
+    use crate::database::migrations::Migrator;
+    use crate::database::models::user::{Column, Entity as User};
+    use crate::environment::Environment;
+    use crate::tests::{no_fixtures, setup_test, test_boot, verified_user};
+
+    fn empty_router(_app: App) -> Router {
+        Router::new()
+    }
+
+    #[tokio::test]
+    async fn runs_once_with_the_app_before_serving() {
+        let seen: Arc<Mutex<Vec<Environment>>> = Arc::default();
+        let record = seen.clone();
+        let boot = test_boot(empty_router).on_start(move |app: App| {
+            let record = record.clone();
+            async move {
+                // The database is usable from the hook.
+                verified_user(&app.db, "started@example.com", "password123").await;
+                record.lock().unwrap().push(app.environment);
+                Ok(())
+            }
+        });
+
+        let test = setup_test::<Migrator, _>(boot, no_fixtures).await;
+
+        assert_eq!(*seen.lock().unwrap(), vec![Environment::Test]);
+        let started = User::find()
+            .filter(Column::Email.eq("started@example.com"))
+            .count(&test.db)
+            .await
+            .unwrap();
+        assert_eq!(started, 1);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "device bus unreachable")]
+    async fn an_error_refuses_the_boot() {
+        let boot = test_boot(empty_router)
+            .on_start(|_app: App| async { Err("device bus unreachable".to_string()) });
+
+        setup_test::<Migrator, _>(boot, no_fixtures).await;
+    }
+
+    #[tokio::test]
+    async fn boots_without_a_hook() {
+        let test = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+
+        assert_eq!(test.server.get("/liveness").await.status_code(), 200);
     }
 }

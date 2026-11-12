@@ -42,6 +42,26 @@ BootConfig::new(app_info, router, job_registry(), job_schedule())
     .with_sync::<comment::Entity>()
 ```
 
+### Starting long-running work
+
+Use `.on_start(...)` for work that lives as long as the process: a connection to a device, a subscription to another service's event stream. The hook receives the finished `App` after migrations and before the server accepts requests. Spawn your tasks and return; returning `Err` refuses the boot.
+
+```rust
+BootConfig::new(app_info, router, job_registry(), job_schedule())
+    .on_start(|app: App| async move {
+        let mut shutdown = app.shutdown.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = watch_devices(app) => {}
+                () = shutdown.recv() => {}
+            }
+        });
+        Ok(())
+    })
+```
+
+Request tests built with `setup_test` run the hook as well. A hook that must not run there checks `app.environment`.
+
 ### Extra config
 
 `BootConfig` is generic over an optional `ExtraConfig` type. Use it to pass application-specific configuration alongside Erno's built-in config:

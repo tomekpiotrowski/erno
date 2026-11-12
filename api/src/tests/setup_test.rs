@@ -264,6 +264,12 @@ where
         skip_default_cors: boot.skip_default_cors,
     };
 
+    if let Some(start) = boot.start {
+        start(app.clone())
+            .await
+            .expect("Application start hook failed");
+    }
+
     let test_router = router(app, boot.app_router);
 
     debug!("Creating test server");

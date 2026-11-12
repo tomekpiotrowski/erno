@@ -13,6 +13,7 @@ use crate::{
     api::health_checks::ok,
     app::App,
     auth::jwt::validate_jwt_secret,
+    boot::StartHook,
     config::Config,
     database::setup_database,
     environment::Environment,
@@ -42,6 +43,7 @@ pub async fn handle_serve_command<AppMigrator: MigratorTrait + 'static, ExtraCon
     skip_default_cors: bool,
     post_migrate: Option<crate::boot::PostMigrateHook>,
     post_serve: Option<crate::boot::PostServeHook>,
+    start: Option<StartHook<ExtraConfig>>,
 ) where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
@@ -225,6 +227,16 @@ pub async fn handle_serve_command<AppMigrator: MigratorTrait + 'static, ExtraCon
         error_reporter,
         skip_default_cors,
     };
+
+    // The application's own long-running work. Before the workers and the
+    // listeners, so a refused boot leaves nothing of ours running.
+    if let Some(hook) = start {
+        if let Err(e) = hook(app.clone()).await {
+            error!("\u{274c} Application start failed: {e}");
+            liveness_server_task.abort();
+            return;
+        }
+    }
 
     // Spawn workers in the background. The handle is retained: this is the one
     // task whose abrupt death corrupts state, by leaving job rows in `running`.
