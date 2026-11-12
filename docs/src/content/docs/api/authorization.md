@@ -80,6 +80,28 @@ async fn list_posts(
 }
 ```
 
+## The `authorize!` macros
+
+`authorize!` and `authorize_view!` turn a policy check into one line. Each evaluates to `Result<(), Forbidden>`; `Forbidden` answers `403` and converts into a `StatusCode`, so `?` works in handlers whose error type is `Forbidden`, `StatusCode`, or your own error with a `From<Forbidden>` conversion.
+
+```rust
+use erno::auth::prelude::*;
+
+async fn update_post(/* … */) -> Result<Json<post::Model>, StatusCode> {
+    // …
+    authorize!(policy, update, &post)?;
+    // …
+}
+```
+
+| Call | Checks |
+|------|--------|
+| `authorize!(policy, read, &entity)` | `can_read` |
+| `authorize!(policy, create)` | `can_create` |
+| `authorize!(policy, update, &entity)` | `can_update` |
+| `authorize!(policy, delete, &entity)` | `can_delete` |
+| `authorize_view!(policy, &entity, view)` | `can_view` with the view's name |
+
 ## Integration with sync
 
 The [Sync](../sync) module requires a policy for each syncable entity. The policy's `readable` scope determines which connected users receive WebSocket push events for a given change — only users for whom the entity would appear in their `readable` query are notified.

@@ -4,13 +4,13 @@
 //!
 //! # Example
 //! ```rust,ignore
-//! use api_core::auth::prelude::*;
+//! use erno::auth::prelude::*;
 //!
 //! pub async fn show(
 //!     current_user: CurrentUser<user::Model>,
 //!     policy: UserPolicy,
 //!     view: ViewParam<UserView>,
-//! ) -> RequestResult {
+//! ) -> Result<Json<Value>, Forbidden> {
 //!     authorize!(policy, read, &entity)?;
 //!     Ok(Json(view.render(entity)))
 //! }
@@ -20,7 +20,7 @@
 pub use crate::auth::CurrentUser;
 
 // Re-export policy traits
-pub use crate::policy::Policy;
+pub use crate::policy::{Forbidden, Policy};
 
 // Re-export view types
 pub use crate::api::view_param::{Renderer, ViewEnum, ViewParam};

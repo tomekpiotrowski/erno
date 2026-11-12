@@ -14,15 +14,15 @@ use serde::Deserialize;
 ///
 /// # Example
 /// ```rust,ignore
-/// use api_core::api::view_param::{ViewParam, ViewEnum, Renderer};
+/// use erno::auth::prelude::*;
 /// use crate::policies::AveragePolicy;
 ///
 /// pub async fn show(
 ///     policy: AveragePolicy,
 ///     view: ViewParam<AverageView>,
-/// ) -> RequestResult {
+/// ) -> Result<Json<Value>, Forbidden> {
 ///     authorize_view!(policy, &average, view)?;
-///     Ok(RequestSuccess::Ok(view.render(average)))
+///     Ok(Json(view.render(average)))
 /// }
 /// ```
 #[derive(Debug, Clone)]

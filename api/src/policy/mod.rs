@@ -1,7 +1,43 @@
 //! Docs: docs/src/content/docs/api/authorization.md
 pub mod macros;
 
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use sea_orm::Select;
+use thiserror::Error;
+
+/// The caller is known but not allowed to do this; answers `403 Forbidden`.
+///
+/// Returned by the [`authorize!`](crate::authorize) and
+/// [`authorize_view!`](crate::authorize_view) macros. It is a response in its
+/// own right and converts into a `StatusCode`, so `?` works in handlers with
+/// either error type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("Forbidden")]
+pub struct Forbidden;
+
+impl Forbidden {
+    /// `Ok` when `allowed`, otherwise `Err(Forbidden)`.
+    pub fn unless(allowed: bool) -> Result<(), Self> {
+        if allowed {
+            Ok(())
+        } else {
+            Err(Self)
+        }
+    }
+}
+
+impl IntoResponse for Forbidden {
+    fn into_response(self) -> Response {
+        StatusCode::FORBIDDEN.into_response()
+    }
+}
+
+impl From<Forbidden> for StatusCode {
+    fn from(_: Forbidden) -> Self {
+        Self::FORBIDDEN
+    }
+}
 
 /// Policy trait for authorization logic.
 ///
