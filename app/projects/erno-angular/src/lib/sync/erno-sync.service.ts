@@ -139,7 +139,7 @@ export class ErnoSyncService implements OnDestroy {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
-    this.subscriptions.add(this.realtime.events$.subscribe(event => this.applyPush(event)));
+    this.subscriptions.add(this.realtime.events$.subscribe(event => void this.applyPush(event)));
     this.realtime.connect();
     await this.pullDelta();
   }
@@ -234,16 +234,28 @@ export class ErnoSyncService implements OnDestroy {
   }
 
   private async applyPush(event: SyncPushEvent): Promise<void> {
+    // Share-only pushes belong to ErnoSharedViewService, never the private
+    // per-user IndexedDB store.
+    if (event.owned === false) return;
     const reg = this.entityHandlers.get(event.entity);
     if (!reg) return;
-    await reg.handler({
-      entity: event.entity,
-      id: event.id,
-      sync_seq: event.sync_seq,
-      deleted: event.deleted,
-      data: event.data,
-    });
-    await this.db.setLastSyncSeq(event.entity, event.sync_seq);
+    try {
+      await reg.handler({
+        entity: event.entity,
+        id: event.id,
+        sync_seq: event.sync_seq,
+        deleted: event.deleted,
+        data: event.data,
+      });
+      // Do not advance `lastSyncSeq` from ephemeral pushes: `erno_sync_clock`
+      // is global across all users and entities, so advancing the durable delta
+      // cursor on push would skip any missed push or late-arriving row. The
+      // durable cursor advances solely through `doPullDelta()`.
+    } catch (err) {
+      const msg = pullErrorMessage(err);
+      this.entityErrors.set(event.entity, msg);
+      this._lastError.next(`${event.entity}: ${msg}`);
+    }
   }
 }
 

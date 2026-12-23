@@ -41,7 +41,15 @@ export class MemoryErrorBuffer implements ErnoErrorBuffer {
   }
 
   async requeue(reports: ErnoErrorReport[]): Promise<void> {
-    this.reports = [...reports, ...this.reports].slice(0, this.maxSize);
+    const combined = [...reports, ...this.reports];
+    const overflow = combined.length - this.maxSize;
+    if (overflow > 0) {
+      // Keep the newest reports and drop the oldest on overflow, matching push().
+      this.reports = combined.slice(overflow);
+      this.droppedCount += overflow;
+    } else {
+      this.reports = combined;
+    }
   }
 
   async size(): Promise<number> {

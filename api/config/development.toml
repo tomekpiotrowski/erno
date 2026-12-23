@@ -52,7 +52,6 @@ jobs = [
   "send_already_registered_email",
   "cancel_stripe_subscription",
   "delete_stripe_customer",
-  "delete_user_files",
   "delete_record_attachments",
   "anonymize_collector_events",
 ]
@@ -65,17 +64,12 @@ default_max_requests = 100
 backoff_multiplier = 2.0
 
 [cors]
-allowed_origins = ["http://localhost:4200", "http://localhost:4300"]
+allowed_origins = ["http://localhost:4200"]
 
 [metrics]
-table_counts = ["users", "job", "job_execution", "files", "file_attachments", "stripe_subscriptions", "email_messages", "admin_event"]
+table_counts = ["users", "job", "job_execution", "files", "file_attachments", "stripe_subscriptions", "email_messages"]
 
-# Operator admin API. Dev password: admin
-[admin]
-username = "admin"
-password_hash = "$argon2id$v=19$m=19456,t=2,p=1$5B2ECOLqakkxkiD5EjKyDQ$PBe29N0j5lou/OHFWQuxjKEnL7fv4GE9MhniBui9rYc"
-
-# Report this application's own errors to the monitoring deployment.
+# Report this application's own errors to a monitoring collector.
 # Inert until `collector_url` is set, so a fresh app never phones home.
 [error_reporting]
 enabled = true

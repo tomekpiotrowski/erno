@@ -9,7 +9,6 @@ use axum::{
 use tower_http::cors::CorsLayer;
 
 use crate::{
-    admin::admin_router,
     api,
     app::App,
     auth::router::auth_router,
@@ -35,26 +34,15 @@ async fn tag_rate_limit_action(mut req: Request, next: Next) -> Response {
 }
 
 fn rate_limit_action_for(path: &str) -> &'static str {
-    if path.starts_with("/admin/api") {
-        "admin"
-    } else {
-        match path {
-            "/api/auth/login" => "user_login",
-            "/api/auth/register" => "user_create",
-            "/api/auth/email/verify" => "user_verify",
-            "/api/auth/email/resend-verification" => "resend_verification",
-            "/api/auth/password-reset/request" => "password_reset_request",
-            "/api/auth/password-reset/confirm" => "password_reset_confirm",
-            "/api/account" => "account_delete",
-            // Error ingest on a monitoring deployment. This is the
-            // identity-blind ceiling; the tier matched to the caller's
-            // credential is applied inside the handler, which can see it.
-            "/api/errors" => "error_ingest",
-            // nginx auth_request for OTLP. Exempt from IP quotas — see
-            // RateLimitAction::OTLP_AUTH.
-            "/api/otlp/auth" => RateLimitAction::OTLP_AUTH,
-            _ => "default",
-        }
+    match path {
+        "/api/auth/login" => "user_login",
+        "/api/auth/register" => "user_create",
+        "/api/auth/email/verify" => "user_verify",
+        "/api/auth/email/resend-verification" => "resend_verification",
+        "/api/auth/password-reset/request" => "password_reset_request",
+        "/api/auth/password-reset/confirm" => "password_reset_confirm",
+        "/api/account" => "account_delete",
+        _ => "default",
     }
 }
 
@@ -87,16 +75,12 @@ where
         .route("/ws", get(authenticated_ws_handler))
         .with_state(app.clone());
 
+    let db_for_readiness = app.db.clone();
     let app_for_dev = app.clone();
-    let admin = admin_router(app.clone());
     // Auth routes are auto-mounted alongside user routes under /api.
     let mut rate_limited = Router::new()
         .nest("/api", auth_router(app.clone()).merge(app_router(app)))
         .merge(ws_router);
-
-    if let Some(admin_router) = admin {
-        rate_limited = rate_limited.nest("/admin/api", admin_router);
-    }
 
     if metrics_enabled || traces_enabled {
         rate_limited = rate_limited.layer(axum::middleware::from_fn(metrics_middleware));
@@ -117,7 +101,10 @@ where
     // Health check and metrics endpoints are excluded from rate limiting intentionally
     let mut base = Router::new()
         .route("/liveness", get(api::health_checks::ok))
-        .route("/readiness", get(api::health_checks::ok))
+        .route(
+            "/readiness",
+            get(api::health_checks::readiness).with_state(db_for_readiness),
+        )
         .merge(rate_limited)
         // A panicking handler would otherwise be caught by hyper and surface as
         // a dropped connection: no status, no log, nothing to report. This turns
@@ -207,15 +194,10 @@ mod extra_cors_tests {
 #[cfg(test)]
 mod rate_limit_action_tests {
     use super::rate_limit_action_for;
-    use crate::rate_limiting::RateLimitAction;
 
     #[test]
-    fn otlp_auth_is_not_the_default_bucket() {
-        assert_eq!(
-            rate_limit_action_for("/api/otlp/auth"),
-            RateLimitAction::OTLP_AUTH
-        );
-        assert_eq!(rate_limit_action_for("/api/errors"), "error_ingest");
+    fn maps_auth_routes_and_defaults_other_paths() {
+        assert_eq!(rate_limit_action_for("/api/auth/login"), "user_login");
         assert_eq!(rate_limit_action_for("/api/widgets"), "default");
     }
 }
@@ -234,7 +216,6 @@ mod dev_inbox_tests {
     use crate::metrics::setup_metrics;
     use crate::rate_limiting::RateLimitState;
     use crate::storage::FileStorage;
-    use crate::sync::queue::SyncQueue;
     use crate::sync::registry::SyncRegistry;
     use crate::tests::{no_fixtures, setup_test, test_boot};
     use crate::websocket::connections::Connections;
@@ -329,7 +310,6 @@ mod dev_inbox_tests {
             db: t.db.clone(),
             mailer: t.mailer.clone(),
             job_queue: t.job_queue.clone(),
-            sync_queue: SyncQueue::mock(),
             sync_registry: Arc::new(SyncRegistry::new()),
             rate_limit_state: RateLimitState::new(t.config.rate_limiting.clone()),
             websocket_connections: Connections::new(),
@@ -368,7 +348,6 @@ mod dev_inbox_tests {
             db: t.db.clone(),
             mailer: t.mailer.clone(),
             job_queue: t.job_queue.clone(),
-            sync_queue: SyncQueue::mock(),
             sync_registry: Arc::new(SyncRegistry::new()),
             rate_limit_state: RateLimitState::new(t.config.rate_limiting.clone()),
             websocket_connections: Connections::new(),

@@ -22,6 +22,9 @@ pub async fn upsert_oauth_user<ExtraConfig>(
 where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
+    if profile.subject.trim().is_empty() {
+        return Err("provider did not return a subject identifier".into());
+    }
     let provider_s = provider.as_str().to_string();
 
     // 1. Existing identity by (provider, subject)
@@ -72,8 +75,12 @@ where
 
     let (user_row, created) = if let Some(u) = existing {
         if u.email_verified_at.is_none() {
+            // Clear any unverified password hash so an attacker who
+            // pre-registered this email cannot log in with their password after
+            // the real owner verifies via OAuth (pre-account takeover).
             let mut am: user::ActiveModel = u.into();
             am.email_verified_at = Set(Some(Utc::now().naive_utc()));
+            am.password_hash = Set(None);
             (am.update(&txn).await.map_err(|e| e.to_string())?, false)
         } else {
             (u, false)
@@ -106,22 +113,8 @@ where
     .map_err(|e| e.to_string())?;
 
     if created {
-        crate::admin_events::emit(
-            &txn,
-            crate::admin_events::USER_REGISTERED,
-            Some(user_row.id),
-            serde_json::json!({ "provider": provider.as_str() }),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        crate::admin_events::emit(
-            &txn,
-            crate::admin_events::USER_VERIFIED,
-            Some(user_row.id),
-            serde_json::json!({ "provider": provider.as_str() }),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        crate::metrics::business::record_user_registered();
+        crate::metrics::business::record_user_verified();
     }
 
     txn.commit().await.map_err(|e| e.to_string())?;

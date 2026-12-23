@@ -8,10 +8,16 @@ pub enum UniqueConstraintError {
     Other(sea_orm::DbErr),
 }
 
-/// Returns true if the error is a PostgreSQL unique constraint violation.
+/// Returns true if the error is a PostgreSQL unique constraint violation (SQLSTATE 23505).
 pub fn is_unique_violation(err: &sea_orm::DbErr) -> bool {
-    err.to_string()
-        .contains("duplicate key value violates unique constraint")
+    if matches!(
+        err.sql_err(),
+        Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+    ) {
+        return true;
+    }
+    let msg = err.to_string();
+    msg.contains("23505") || msg.contains("duplicate key value violates unique constraint")
 }
 
 /// Maps database unique constraint violations to uniqueness errors

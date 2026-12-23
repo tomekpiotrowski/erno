@@ -13,7 +13,6 @@ export * from './lib/http/erno-http.service';
 export * from './lib/realtime/erno-realtime.service';
 export * from './lib/sync/erno-database.service';
 export * from './lib/sync/erno-sync.service';
-export * from './lib/storage/erno-storage.service';
 export * from './lib/billing/erno-billing.service';
 export * from './lib/share/erno-share.service';
 export * from './lib/share/erno-shared-view.service';

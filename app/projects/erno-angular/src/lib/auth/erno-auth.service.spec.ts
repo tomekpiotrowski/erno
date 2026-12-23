@@ -157,4 +157,36 @@ describe('ErnoAuthService', () => {
     http.expectOne(REFRESH_URL).flush(pair('fresh'));
     expect(service.accessToken).toBe('access_fresh');
   });
+
+  it('sends new_password when confirming a password reset', () => {
+    build();
+    service.confirmPasswordReset('reset-tok', 'new-secret-123').subscribe();
+    const req = http.expectOne('http://api/api/auth/password-reset/confirm');
+    expect(req.request.body).toEqual({ token: 'reset-tok', new_password: 'new-secret-123' });
+    req.flush(pair('reset'));
+    expect(service.accessToken).toBe('access_reset');
+  });
+
+  it('awaits wiping local sync storage before logout completes', async () => {
+    localStorage.setItem('erno_refresh_token', 'stored_refresh');
+    localStorage.setItem('erno_user', JSON.stringify({ id: 'user-1', email: 'user@example.com' }));
+    sessionStorage.setItem('erno_access_token', 'live_access');
+    build();
+    const db = TestBed.inject(ErnoDatabaseService) as unknown as { clear: ReturnType<typeof vi.fn> };
+    let finishClear!: () => void;
+    db.clear.mockReturnValue(new Promise<void>(resolve => { finishClear = resolve; }));
+
+    let completed = false;
+    service.logout().subscribe({ complete: () => (completed = true) });
+    http.expectOne('http://api/api/auth/logout').flush(null);
+
+    expect(service.accessToken).toBeNull();
+    expect(service.refreshToken).toBeNull();
+    expect(db.clear).toHaveBeenCalledTimes(1);
+    expect(completed).toBe(false);
+
+    finishClear();
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    expect(completed).toBe(true);
+  });
 });

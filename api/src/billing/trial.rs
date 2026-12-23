@@ -48,13 +48,7 @@ pub async fn create_trial(
     )
     .await?;
 
-    crate::admin_events::emit_ok(
-        db,
-        crate::admin_events::SUBSCRIPTION_ACTIVATED,
-        Some(user_id),
-        serde_json::json!({ "type": "trial", "plan": plan }),
-    )
-    .await;
+    crate::metrics::business::record_subscription_activated();
 
     Ok(())
 }

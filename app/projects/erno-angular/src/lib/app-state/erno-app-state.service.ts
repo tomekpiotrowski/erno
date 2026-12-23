@@ -29,7 +29,11 @@ interface PluginListenerHandle {
  */
 @Injectable()
 export class ErnoAppStateService implements OnDestroy {
-  private _state = new BehaviorSubject<ErnoAppState>('active');
+  private _state = new BehaviorSubject<ErnoAppState>(
+    typeof document !== 'undefined' && document.visibilityState === 'hidden'
+      ? 'background'
+      : 'active',
+  );
 
   /** Current state, replayed to new subscribers. */
   readonly state$ = this._state.asObservable();
@@ -42,6 +46,7 @@ export class ErnoAppStateService implements OnDestroy {
 
   private capacitorHandle: PluginListenerHandle | null = null;
   private visibilityHandler: (() => void) | null = null;
+  private destroyed = false;
 
   constructor(private zone: NgZone) {
     void this.init();
@@ -62,6 +67,7 @@ export class ErnoAppStateService implements OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     void this.capacitorHandle?.remove();
     this.capacitorHandle = null;
     if (this.visibilityHandler && typeof document !== 'undefined') {
@@ -85,15 +91,21 @@ export class ErnoAppStateService implements OnDestroy {
           /* webpackIgnore: true */
           specifier
         )) as { App: CapacitorAppPlugin };
-        this.capacitorHandle = await mod.App.addListener('appStateChange', ({ isActive }) =>
+        const handle = await mod.App.addListener('appStateChange', ({ isActive }) =>
           this.zone.run(() => this.notifyStateChange(isActive ? 'active' : 'background')),
         );
+        if (this.destroyed) {
+          void handle.remove();
+          return;
+        }
+        this.capacitorHandle = handle;
         return;
       } catch {
         // Plugin missing or failed to load — fall back to the web listener.
       }
     }
 
+    if (this.destroyed) return;
     if (typeof document !== 'undefined') {
       this.visibilityHandler = () =>
         this.zone.run(() =>

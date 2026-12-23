@@ -62,7 +62,10 @@ export function otlpLogsFromEnvelope(envelope: ErnoErrorEnvelope): unknown {
     value: { stringValue: value },
   });
   const records = envelope.events.map((event) => {
-    const attributes: OtlpAttribute[] = [attr('exception.type', event.type)];
+    const attributes: OtlpAttribute[] = [
+      attr('exception.type', event.type),
+      attr('erno.source', 'app'),
+    ];
     if (event.stack) {
       attributes.push(attr('exception.stacktrace', event.stack));
     }
@@ -73,7 +76,14 @@ export function otlpLogsFromEnvelope(envelope: ErnoErrorEnvelope): unknown {
       attributes.push(attr('erno.fingerprint', JSON.stringify(event.fingerprint)));
     }
     for (const [key, value] of Object.entries(event.context ?? {})) {
-      const mapped = key === 'file' ? 'code.filepath' : key;
+      const mapped =
+        key === 'file'
+          ? 'code.filepath'
+          : key === 'user_id'
+            ? 'enduser.id'
+            : key === 'user_email'
+              ? 'user.email'
+              : key;
       attributes.push(attr(mapped, typeof value === 'string' ? value : JSON.stringify(value)));
     }
     const nanos = event.timestamp

@@ -1,6 +1,7 @@
 mod plan;
 
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -36,7 +37,7 @@ pub async fn handle_upgrade(args: UpgradeArgs) -> ui::Cmd {
 
     if args.dry_run {
         if !plan.blocking.is_empty() {
-            return Ok(());
+            return Err(ui::Failure::Silent);
         }
         if plan.is_current() {
             ui::blank();
@@ -55,7 +56,15 @@ pub async fn handle_upgrade(args: UpgradeArgs) -> ui::Cmd {
     }
 
     let n = plan.steps.len();
-    let proceed = args.yes || ui::confirm(&format!("Proceed with {n} updates?"), true);
+    let proceed = if args.yes {
+        true
+    } else if !std::io::stdin().is_terminal() {
+        return Err(ui::Failure::Message(
+            "non-interactive shell — pass --yes to apply the upgrade plan".into(),
+        ));
+    } else {
+        ui::confirm(&format!("Proceed with {n} updates?"), true)
+    };
     if !proceed {
         ui::warn("cancelled");
         return Ok(());
@@ -114,7 +123,6 @@ fn snapshot(root: &Path, force: bool) -> Result<ProjectSnapshot, ui::Failure> {
         git: inspect_git(root),
         force,
         app_package: read_if(root.join("app/package.json")),
-        admin_package: read_if(root.join("admin/package.json")),
         api_cargo: read_if(root.join("api/Cargo.toml")),
     })
 }

@@ -22,6 +22,7 @@ bootstrapApplication(AppComponent, {
     provideErno({
       baseUrl: environment.apiUrl,
       wsUrl: environment.wsUrl,
+      errorReporting: environment.errorReporting,
     }),
     provideRouter(routes, withPreloading(PreloadAllModules), withComponentInputBinding()),
   ],

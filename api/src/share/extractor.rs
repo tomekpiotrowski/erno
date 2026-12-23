@@ -38,6 +38,8 @@ where
             None
         };
 
+        const MAX_SHARE_TOKENS_PER_REQUEST: usize = 16;
+
         let raw_tokens: Vec<String> = parts
             .headers
             .get_all(SHARE_TOKEN_HEADER)
@@ -46,6 +48,7 @@ where
             .flat_map(|v| v.split(','))
             .map(str::trim)
             .filter(|t| !t.is_empty())
+            .take(MAX_SHARE_TOKENS_PER_REQUEST)
             .map(String::from)
             .collect();
 

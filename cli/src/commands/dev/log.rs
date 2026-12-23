@@ -46,7 +46,8 @@ impl LogSink {
             .and_then(|_| {
                 OpenOptions::new()
                     .create(true)
-                    .append(true)
+                    .write(true)
+                    .truncate(true)
                     .open(&path)
                     .ok()
             })
@@ -83,7 +84,8 @@ impl LogSink {
         if let Some(file) = &self.file {
             if let Ok(mut f) = file.lock() {
                 // The file copy stays uncoloured so it greps cleanly.
-                let _ = writeln!(f, "[{label}] {line}");
+                let plain = ui::strip_ansi(line);
+                let _ = writeln!(f, "[{label}] {plain}");
             }
         }
         // Readiness polls stay in the file; they must not fill the TUI ring
@@ -151,33 +153,6 @@ pub fn is_error_line(line: &str) -> bool {
         || plain.contains("error[E")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WireKind {
-    Request { error: bool },
-    Reload,
-}
-
-/// WIRE is the log stream: HTTP access, HMR, panics.
-/// `None` is chatter (or erno's own probe). Loki/Tempo `level=error` idle
-/// lines are not traffic.
-pub fn classify_wire_line(line: &str) -> Option<WireKind> {
-    let plain = ui::strip_ansi(line);
-    if is_probe_line(&plain) {
-        return None;
-    }
-    let lower = plain.to_ascii_lowercase();
-    if is_reload_line(&lower) {
-        return Some(WireKind::Reload);
-    }
-    if let Some(error) = http_event_error(&plain) {
-        return Some(WireKind::Request { error });
-    }
-    if is_panic_line(&plain, &lower) {
-        return Some(WireKind::Request { error: true });
-    }
-    None
-}
-
 /// erno's readiness polls. Logged by the child, not interesting as traffic.
 pub fn is_probe_line(line: &str) -> bool {
     let plain = ui::strip_ansi(line);
@@ -185,25 +160,6 @@ pub fn is_probe_line(line: &str) -> bool {
         return hit.is_probe();
     }
     extract_uri(&plain).is_some_and(is_health_path)
-}
-
-fn is_reload_line(lower: &str) -> bool {
-    lower.contains("hmr")
-        || lower.contains("reload")
-        || lower.contains("rebuilt")
-        || lower.contains("rebuilding")
-        || lower.contains("changes detected")
-}
-
-fn is_panic_line(plain: &str, lower: &str) -> bool {
-    lower.contains("panic") || plain.contains('✖') || plain.contains("error[E")
-}
-
-fn http_event_error(plain: &str) -> Option<bool> {
-    if let Some(hit) = parse_access_log(plain) {
-        return Some(hit.is_error());
-    }
-    parse_tower_finished(plain)
 }
 
 fn is_health_path(uri: &str) -> bool {
@@ -220,18 +176,12 @@ fn extract_uri(plain: &str) -> Option<&str> {
 }
 
 struct AccessHit {
-    status: u16,
     method: Option<String>,
-    duration_ms: f64,
 }
 
 impl AccessHit {
     fn is_probe(&self) -> bool {
         matches!(self.method.as_deref(), Some("HEAD" | "OPTIONS"))
-    }
-
-    fn is_error(&self) -> bool {
-        self.status >= 500 || self.duration_ms > 500.0
     }
 }
 
@@ -240,7 +190,7 @@ fn parse_access_log(line: &str) -> Option<AccessHit> {
     let start = line.find('[')?;
     let rest = &line[start..];
     let close = rest.find(']')?;
-    let status: u16 = rest[1..close].parse().ok()?;
+    let _status: u16 = rest[1..close].parse().ok()?;
     let mut rest = rest[close + 1..].trim();
     let mut method = None;
     for m in ["HEAD", "OPTIONS", "PATCH", "DELETE", "POST", "PUT", "GET"] {
@@ -259,33 +209,8 @@ fn parse_access_log(line: &str) -> Option<AccessHit> {
     if !path.starts_with('/') {
         return None;
     }
-    let duration_ms = dur.strip_suffix("ms")?.parse().ok()?;
-    Some(AccessHit {
-        status,
-        method,
-        duration_ms,
-    })
-}
-
-/// tower-http: `finished processing request latency=3 ms status=200 method=GET uri=/api/x`
-fn parse_tower_finished(plain: &str) -> Option<bool> {
-    if !plain.contains("finished processing request") {
-        return None;
-    }
-    let status = field_after(plain, "status=")?.parse::<u16>().ok()?;
-    let uri = extract_uri(plain)?;
-    if is_health_path(uri) {
-        return None;
-    }
-    let latency = field_after(plain, "latency=")
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0);
-    Some(status >= 500 || latency > 500.0)
-}
-
-fn field_after<'a>(plain: &'a str, key: &str) -> Option<&'a str> {
-    let rest = plain.split(key).nth(1)?;
-    Some(rest.split_whitespace().next().unwrap_or(rest))
+    let _duration_ms: f64 = dur.strip_suffix("ms")?.parse().ok()?;
+    Some(AccessHit { method })
 }
 
 #[cfg(test)]
@@ -368,52 +293,5 @@ mod tests {
         assert!(file.contains("HEAD /"));
         assert!(file.contains("uri=/readiness"));
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn classify_wire_line_reads_http_hmr_and_skips_probes() {
-        assert_eq!(
-            classify_wire_line("22:41:58 [200] / 2ms"),
-            Some(WireKind::Request { error: false })
-        );
-        assert_eq!(
-            classify_wire_line("22:42:02 [500] /broken 12ms"),
-            Some(WireKind::Request { error: true })
-        );
-        assert_eq!(classify_wire_line("22:41:58 [200] HEAD / 2ms"), None);
-        assert_eq!(
-            classify_wire_line("23:17:00.03 DEBUG [200] GET /api/projects 4ms"),
-            Some(WireKind::Request { error: false })
-        );
-        assert_eq!(
-            classify_wire_line(
-                "request: finished processing request latency=3 ms status=200 method=GET uri=/api/projects version=HTTP/1.1"
-            ),
-            Some(WireKind::Request { error: false })
-        );
-        assert_eq!(
-            classify_wire_line(
-                "request: finished processing request latency=1 ms status=200 method=GET uri=/readiness version=HTTP/1.1"
-            ),
-            None
-        );
-        assert_eq!(
-            classify_wire_line("Page reload sent to client"),
-            Some(WireKind::Reload)
-        );
-        assert_eq!(
-            classify_wire_line("✔ Changes detected. Rebuilding..."),
-            Some(WireKind::Reload)
-        );
-        assert_eq!(
-            classify_wire_line("Worker 'default-0' received job notification"),
-            None
-        );
-        assert_eq!(
-            classify_wire_line(
-                r#"level=error msg="error processing requests from scheduler" err="context canceled""#
-            ),
-            None
-        );
     }
 }

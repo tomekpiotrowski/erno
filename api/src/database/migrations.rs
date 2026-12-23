@@ -2,7 +2,6 @@ pub use sea_orm_migration::prelude::*;
 
 mod m20250805_180000_create_update_at_trigger;
 mod m20250805_192936_create_job;
-mod m20260203_190033_create_websocket_message;
 mod m20260513_000001_create_users;
 mod m20260513_000002_create_user_tokens;
 mod m20260513_100000_create_sync_infrastructure;
@@ -20,7 +19,6 @@ mod m20260608_000002_create_share_grants;
 mod m20260727_031500_add_last_active_at_to_users;
 mod m20260806_120000_oauth_and_nullable_password;
 mod m20260813_120000_create_email_messages;
-mod m20260813_121000_create_admin_event;
 mod m20260813_122000_admin_count_indexes;
 
 #[async_trait::async_trait]
@@ -29,7 +27,6 @@ impl MigratorTrait for Migrator {
         vec![
             Box::new(m20250805_180000_create_update_at_trigger::Migration),
             Box::new(m20250805_192936_create_job::Migration),
-            Box::new(m20260203_190033_create_websocket_message::Migration),
             Box::new(m20260513_000001_create_users::Migration),
             Box::new(m20260513_000002_create_user_tokens::Migration),
             Box::new(m20260513_100000_create_sync_infrastructure::Migration),
@@ -47,7 +44,6 @@ impl MigratorTrait for Migrator {
             Box::new(m20260727_031500_add_last_active_at_to_users::Migration),
             Box::new(m20260806_120000_oauth_and_nullable_password::Migration),
             Box::new(m20260813_120000_create_email_messages::Migration),
-            Box::new(m20260813_121000_create_admin_event::Migration),
             Box::new(m20260813_122000_admin_count_indexes::Migration),
         ]
     }

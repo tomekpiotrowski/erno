@@ -267,7 +267,7 @@ fn conventional(root: &Path) -> Vec<Package> {
         packages.push(rust_package("api", "api"));
     }
 
-    for (name, dir) in [("app", "app"), ("www", "www"), ("admin", "admin")] {
+    for (name, dir) in [("app", "app"), ("www", "www")] {
         if let Some(package) = javascript_package(root, name, dir) {
             packages.push(package);
         }

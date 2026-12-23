@@ -1,5 +1,5 @@
 use chrono::Utc;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -28,60 +28,36 @@ impl<ExtraConfig: Clone + Send + Sync + 'static> Job<ExtraConfig>
     }
 }
 
-async fn expire_trial_and_gift_subscriptions(
+pub(crate) async fn expire_trial_and_gift_subscriptions(
     db: &DatabaseConnection,
 ) -> Result<(), sea_orm::DbErr> {
-    use crate::billing::models::{gift_subscription, trial_subscription};
-    use crate::database::models::user;
-
     let now = Utc::now().naive_utc();
 
-    // Find users with expired trial subscriptions
-    let expired_trials = trial_subscription::Entity::find()
-        .filter(trial_subscription::Column::ActiveUntil.lt(now))
-        .all(db)
-        .await?;
+    // Clear cached trial subscriptions whose window has elapsed, in a single set-based update.
+    db.execute(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE users u \
+         SET subscription_id = NULL, subscription_type = NULL, subscription_plan = NULL \
+         FROM trial_subscriptions t \
+         WHERE u.subscription_id = t.id \
+           AND u.subscription_type = 'trial' \
+           AND t.active_until < $1",
+        vec![now.into()],
+    ))
+    .await?;
 
-    for trial in expired_trials {
-        let u = user::Entity::find_by_id(trial.user_id).one(db).await?;
-        if let Some(u) = u {
-            // Only clear cache if this trial is the currently cached subscription
-            if u.subscription_id == Some(trial.id) {
-                user::Entity::update(user::ActiveModel {
-                    id: Set(u.id),
-                    subscription_id: Set(None),
-                    subscription_type: Set(None),
-                    subscription_plan: Set(None),
-                    ..Default::default()
-                })
-                .exec(db)
-                .await?;
-            }
-        }
-    }
-
-    // Find users with expired gift subscriptions
-    let expired_gifts = gift_subscription::Entity::find()
-        .filter(gift_subscription::Column::ActiveUntil.lt(now))
-        .all(db)
-        .await?;
-
-    for gift in expired_gifts {
-        let u = user::Entity::find_by_id(gift.user_id).one(db).await?;
-        if let Some(u) = u {
-            if u.subscription_id == Some(gift.id) {
-                user::Entity::update(user::ActiveModel {
-                    id: Set(u.id),
-                    subscription_id: Set(None),
-                    subscription_type: Set(None),
-                    subscription_plan: Set(None),
-                    ..Default::default()
-                })
-                .exec(db)
-                .await?;
-            }
-        }
-    }
+    // Clear cached gift subscriptions whose window has elapsed, in a single set-based update.
+    db.execute(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE users u \
+         SET subscription_id = NULL, subscription_type = NULL, subscription_plan = NULL \
+         FROM gift_subscriptions g \
+         WHERE u.subscription_id = g.id \
+           AND u.subscription_type = 'gift' \
+           AND g.active_until < $1",
+        vec![now.into()],
+    ))
+    .await?;
 
     Ok(())
 }

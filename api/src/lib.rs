@@ -9,8 +9,6 @@
 // Modules will be added as we migrate functionality
 
 pub mod account;
-pub mod admin;
-pub mod admin_events;
 pub mod api;
 pub mod app;
 pub mod app_info;

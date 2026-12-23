@@ -1,4 +1,5 @@
 //! Docs: docs/src/content/docs/api/telemetry.md
+pub mod business;
 pub mod collector;
 pub mod db_stats;
 pub mod http;
@@ -62,7 +63,10 @@ pub async fn metrics_handler(
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "));
 
-        if provided != Some(expected.as_str()) {
+        let matches = provided.is_some_and(|p| {
+            crate::auth::oauth::state::constant_time_eq(p.as_bytes(), expected.as_bytes())
+        });
+        if !matches {
             return StatusCode::UNAUTHORIZED.into_response();
         }
     }

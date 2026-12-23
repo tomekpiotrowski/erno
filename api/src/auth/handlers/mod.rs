@@ -8,8 +8,7 @@ pub mod resend_verification;
 pub mod verify_email;
 
 use chrono::Utc;
-use sea_orm::ActiveModelTrait;
-use sea_orm::Set;
+use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
 
 use crate::{
     app::App,
@@ -47,6 +46,19 @@ pub async fn issue_token_pair<ExtraConfig>(
 where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
+    issue_token_pair_with_conn(app, &app.db, user).await
+}
+
+/// Same as [`issue_token_pair`], executing the refresh-token insert on `db`
+/// (e.g., an open transaction so credential updates and session issuance commit atomically).
+pub(crate) async fn issue_token_pair_with_conn<ExtraConfig, C: ConnectionTrait>(
+    app: &App<ExtraConfig>,
+    db: &C,
+    user: &user::Model,
+) -> Result<TokenPair, IssueTokenError>
+where
+    ExtraConfig: Clone + Send + Sync + 'static,
+{
     let access_token = generate_token(&app.config, user.id, user.token_version)?;
 
     let raw_refresh = generate_secure_token(64);
@@ -60,7 +72,7 @@ where
         expires_at: Set(expires_at),
         ..Default::default()
     }
-    .insert(&app.db)
+    .insert(db)
     .await?;
 
     Ok(TokenPair {

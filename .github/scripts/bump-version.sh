@@ -84,6 +84,10 @@ pkg["version"] = version
 pkg_path.write_text(json.dumps(pkg, indent=2) + "\n")
 PY
 
+if command -v cargo >/dev/null 2>&1; then
+  cargo update --workspace --offline >/dev/null 2>&1 || cargo update --workspace >/dev/null
+fi
+
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   echo "version=$version" >> "$GITHUB_OUTPUT"
   echo "tag=$tag" >> "$GITHUB_OUTPUT"

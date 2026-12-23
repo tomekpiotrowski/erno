@@ -1,4 +1,4 @@
-use crate::global_config::{GithubConfig, GlobalConfig};
+use crate::global_config::{GlobalConfig, PostgresConfig};
 use crate::ui;
 
 pub async fn handle_setup() -> ui::Cmd {
@@ -18,43 +18,14 @@ pub async fn handle_setup() -> ui::Cmd {
 
     verify_postgres_connection(&admin_url).await.map_err(|e| {
         format!(
-            "could not connect to PostgreSQL: {e}\n\
-             Check that PostgreSQL is running and the credentials are correct."
+            "PostgreSQL check failed: {e}\n\
+             Check that PostgreSQL is running and the role has CREATEDB and CREATEROLE privileges."
         )
     })?;
-    ui::ok("PostgreSQL connection");
-
-    ui::section(ui::icon::CLOUD, "GitHub");
-    ui::detail(
-        "Optional — enables `erno deploy` automation.\n\
-         Required scopes: repo, write:packages\n\
-         Create one at: https://github.com/settings/tokens/new",
-    );
-    ui::blank();
-    let github_token_input = ui::prompt("GitHub token [skip]", "");
-
-    let github = if github_token_input.is_empty() {
-        None
-    } else {
-        match verify_github_token(&github_token_input).await {
-            Ok(login) => {
-                ui::ok(format!("GitHub token ({login})"));
-                Some(GithubConfig {
-                    token: github_token_input,
-                })
-            }
-            Err(e) => {
-                // Not fatal: GitHub is optional, so we save the rest.
-                ui::warn(format!("could not verify the GitHub token: {e}"));
-                ui::detail("Skipping GitHub configuration.");
-                None
-            }
-        }
-    };
+    ui::ok("PostgreSQL connection and privileges");
 
     let config = GlobalConfig {
-        postgres: crate::global_config::PostgresConfig { admin_url },
-        github,
+        postgres: PostgresConfig { admin_url },
     };
     config
         .save()
@@ -69,40 +40,41 @@ pub async fn handle_setup() -> ui::Cmd {
     Ok(())
 }
 
-async fn verify_github_token(token: &str) -> Result<String, String> {
-    let client = reqwest::Client::new();
-    let resp = client
-        .get("https://api.github.com/user")
-        .header("Authorization", format!("Bearer {token}"))
-        .header("User-Agent", "erno-cli")
-        .send()
+async fn verify_postgres_connection(url: &str) -> Result<(), String> {
+    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
         .await
         .map_err(|e| e.to_string())?;
-
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
-    }
-
-    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    let login = json["login"]
-        .as_str()
-        .ok_or("missing login field")?
-        .to_string();
-    Ok(login)
-}
-
-async fn verify_postgres_connection(url: &str) -> Result<(), tokio_postgres::Error> {
-    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
-    // Quick privilege check: attempt to create and drop a probe database
-    client
-        .execute("CREATE DATABASE erno_setup_probe", &[])
+
+    // Check role privileges directly instead of creating/dropping a probe DB
+    // (which swallowed errors and could not detect missing CREATEROLE).
+    let row = client
+        .query_one(
+            "SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = current_user",
+            &[],
+        )
         .await
-        .ok(); // may already exist from a previous run
-    client
-        .execute("DROP DATABASE IF EXISTS erno_setup_probe", &[])
-        .await?;
+        .map_err(|e| e.to_string())?;
+    let is_super: bool = row.get(0);
+    let can_create_db: bool = row.get(1);
+    let can_create_role: bool = row.get(2);
+
+    if !is_super {
+        let mut missing = Vec::new();
+        if !can_create_db {
+            missing.push("CREATEDB");
+        }
+        if !can_create_role {
+            missing.push("CREATEROLE");
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "role is missing required PostgreSQL privileges: {}",
+                missing.join(", ")
+            ));
+        }
+    }
     Ok(())
 }

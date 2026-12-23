@@ -35,7 +35,7 @@ impl S3Storage {
             .credentials_provider(credentials);
 
         if let Some(endpoint) = &config.endpoint {
-            builder = builder.endpoint_url(endpoint);
+            builder = builder.endpoint_url(endpoint).force_path_style(true);
         }
 
         Self {
@@ -81,11 +81,11 @@ impl StorageService for S3Storage {
             .send()
             .await
             .map_err(|e| {
-                let msg = e.to_string();
-                if msg.contains("NoSuchKey") || msg.contains("404") {
+                let is_not_found = e.as_service_error().is_some_and(|se| se.is_no_such_key());
+                if is_not_found {
                     StorageError::NotFound(key.to_string())
                 } else {
-                    StorageError::DownloadFailed(msg)
+                    StorageError::DownloadFailed(e.to_string())
                 }
             })?;
 

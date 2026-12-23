@@ -54,7 +54,6 @@ This creates:
 my_app/
 ├── api/     # Rust backend (erno library)
 ├── app/     # Ionic / Angular / Capacitor product app (erno-angular)
-├── admin/   # Operator console
 └── www/     # Astro static marketing / landing page
 ```
 
@@ -66,7 +65,6 @@ The API applies pending migrations on boot. `erno new` can start the dev servers
 |---------|-----|
 | Marketing | http://localhost:4321 |
 | Product app | http://localhost:4200 |
-| Operator console | http://localhost:4300 |
 | API | http://localhost:3000 |
 
 When developing against a local erno checkout:
@@ -81,7 +79,7 @@ erno new my_app --erno-path /path/to/erno
 erno test
 ```
 
-Creates the test database if needed, then runs API request specs, the app Karma suite, and Playwright e2e tests (`e2e/`). See [Testing](/api/testing/).
+Creates the test database if needed, then runs API request specs, app tests, and Playwright e2e tests (`e2e/`). See [Testing](/api/testing/).
 
 ## 5. Run the API
 
@@ -92,7 +90,7 @@ cargo run
 
 `serve` (the default) waits for migrations before accepting traffic. Use `cargo run -- db migrate up` only when you want to apply migrations without starting the server.
 
-Health check: `http://localhost:3000/health`.
+Health checks: `http://localhost:3000/liveness` and `http://localhost:3000/readiness`.
 
 Built-in app commands (`cargo run --` from `api/`):
 
@@ -130,7 +128,7 @@ cd www && bun install && bun run dev
 
 The app scaffold wires `ErnoModule.forRoot()` with login, register, password reset, and email verification screens. See [App overview](/app/) for service setup.
 
-The `www/` site is a static Astro landing page (SEO-friendly). CTAs link to the product app (`/login`, `/register`). In production those hosts are typically `example.com` (www) and `app.example.com` (app) — see [Deploy](/cli/deploy/).
+The `www/` site is a static Astro landing page (SEO-friendly). CTAs link to the product app (`/login`, `/register`).
 
 ## What you get
 
@@ -141,7 +139,7 @@ The `www/` site is a static Astro landing page (SEO-friendly). CTAs link to the 
 | Sync | Offline-first delta sync + WebSocket push |
 | Billing | Stripe, gift, and trial subscriptions |
 | Storage | Local or S3-compatible files |
-| Ops | Admin HTTP API, Angular operator app, Prometheus metrics |
+| Ops | Prometheus metrics, OpenTelemetry export, error reporting |
 
 ## Manual API-only setup
 
@@ -153,4 +151,3 @@ If you only need the Rust library without the CLI scaffold, see [Manual API setu
 - [Authentication (API)](/api/authentication/) — protect handlers with `CurrentUser`
 - [Authentication (App)](/app/authentication/) — login and token refresh on the client
 - [Sync an entity end-to-end](/guides/sync-an-entity/) — first offline-first model
-- [Deploy](/cli/deploy/) — Docker, Kubernetes, and production install

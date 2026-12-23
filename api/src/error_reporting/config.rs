@@ -1,7 +1,5 @@
 //! Configuration for reporting this application's own errors.
 //!
-//! Docs: docs/src/content/docs/monitoring/error-reporting.md
-//!
 //! [`ErrorReportingConfig`] is held by every Erno app and describes how to
 //! *send* reports. The receiving half lives with the collector, in the
 //! separately deployed `erno-monitoring` crate.
@@ -66,10 +64,6 @@ pub struct ErrorReportingConfig {
     #[serde(default = "default_true")]
     pub capture_panics: bool,
 
-    /// Reserved for the v2 5xx-response middleware. Not yet implemented.
-    #[serde(default)]
-    pub capture_5xx: bool,
-
     /// Tracing targets never captured, e.g. a chatty third-party crate.
     #[serde(default)]
     pub ignore_targets: Vec<String>,
@@ -100,7 +94,6 @@ impl Default for ErrorReportingConfig {
             circuit_breaker_cooldown_ms: default_circuit_breaker_cooldown_ms(),
             capture_tracing_errors: true,
             capture_panics: true,
-            capture_5xx: false,
             ignore_targets: Vec::new(),
             report_health: true,
             health_interval_seconds: default_health_interval_seconds(),

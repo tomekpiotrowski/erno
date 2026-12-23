@@ -29,8 +29,9 @@ where
     )
         .into_response();
 
+    let email = body.email.trim().to_lowercase();
     let user = user::Entity::find()
-        .filter(user::Column::Email.eq(&body.email))
+        .filter(user::Column::Email.eq(&email))
         .one(&app.db)
         .await;
 

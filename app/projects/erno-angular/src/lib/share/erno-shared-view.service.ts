@@ -1,6 +1,7 @@
 import { Inject, Injectable, OnDestroy } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { BehaviorSubject, Observable, Subscription, firstValueFrom } from 'rxjs';
+import { filter, skip } from 'rxjs/operators';
 import { ERNO_CONFIG, ErnoConfig } from '../erno.config';
 import {
   ErnoRealtimeService,
@@ -19,6 +20,8 @@ interface OpenShare {
   subscription: ShareSubscription;
   /** Per-share delta cursor — independent of the durable per-user lastSyncSeq. */
   sinces: Map<string, number>;
+  /** Items fetched under this share, partitioned so closing one share never leaves ghosts. */
+  itemsByEntity: Map<string, Map<string, Record<string, unknown>>>;
 }
 
 /**
@@ -41,10 +44,10 @@ interface OpenShare {
 export class ErnoSharedViewService implements OnDestroy {
   private entityEndpoints = new Map<string, string>();
   private stores = new Map<string, BehaviorSubject<Record<string, unknown>[]>>();
-  private itemsByEntity = new Map<string, Map<string, Record<string, unknown>>>();
   private openShares = new Map<string, OpenShare>();
   private pushSubscription: Subscription | null = null;
   private revokeSubscription: Subscription | null = null;
+  private reconnectSubscription: Subscription | null = null;
 
   constructor(
     @Inject(ERNO_CONFIG) private config: ErnoConfig,
@@ -73,6 +76,7 @@ export class ErnoSharedViewService implements OnDestroy {
       token,
       subscription,
       sinces: new Map(),
+      itemsByEntity: new Map(),
     });
     this.ensureStreams();
     await this.pull(subscription.share_id);
@@ -93,7 +97,7 @@ export class ErnoSharedViewService implements OnDestroy {
         }),
       );
       for (const item of response.items) {
-        this.applyItem(entity, item);
+        this.applyItemForShare(open, entity, item);
       }
       open.sinces.set(entity, response.next_since);
     }
@@ -107,15 +111,15 @@ export class ErnoSharedViewService implements OnDestroy {
     } catch {
       // Connection may already be gone; dropping local state is what matters.
     }
-    if (this.openShares.size === 0) {
-      this.clearAll();
-    }
+    this.emitAllStores();
   }
 
   ngOnDestroy(): void {
     this.pushSubscription?.unsubscribe();
     this.revokeSubscription?.unsubscribe();
-    this.clearAll();
+    this.reconnectSubscription?.unsubscribe();
+    this.openShares.clear();
+    this.emitAllStores();
   }
 
   private ensureStreams(): void {
@@ -124,40 +128,102 @@ export class ErnoSharedViewService implements OnDestroy {
     );
     // A revoked share closes its view and drops its rows immediately.
     this.revokeSubscription ??= this.realtime.shareEvents$.subscribe(event => {
-      if (event.type === 'share-revoked' && this.openShares.has(event.share_id)) {
-        this.openShares.delete(event.share_id);
-        if (this.openShares.size === 0) {
-          this.clearAll();
-        }
+      if (event.type === 'share-revoked' && this.openShares.delete(event.share_id)) {
+        this.emitAllStores();
       }
     });
+    // When the socket drops and reconnects, share subscriptions live only on
+    // the connection principal — re-subscribe each open share and catch up.
+    if (!this.reconnectSubscription && this.realtime.connected$) {
+      this.reconnectSubscription = this.realtime.connected$
+        .pipe(filter(Boolean), skip(1))
+        .subscribe(() => void this.resubscribeAll());
+    }
+  }
+
+  private async resubscribeAll(): Promise<void> {
+    for (const [shareId, open] of [...this.openShares.entries()]) {
+      try {
+        await this.realtime.subscribeShare(open.token);
+        await this.pull(shareId);
+      } catch {
+        // Share may have expired or been revoked while disconnected.
+        this.openShares.delete(shareId);
+        this.emitAllStores();
+      }
+    }
   }
 
   private applyPush(event: SyncPushEvent): void {
     if (this.openShares.size === 0) return;
     if (!this.entityEndpoints.has(event.entity)) return;
     const data = event.data as Record<string, unknown> | null;
-    this.applyItem(event.entity, {
+    const normalized = {
       id: event.id,
       ...(data ?? {}),
       deleted_at: event.deleted
         ? new Date().toISOString()
         : ((data?.['deleted_at'] as string | null | undefined) ?? null),
-    });
+    };
+
+    // When the server tags which active shares matched this push, route it
+    // exclusively to those shares. A private push (`share_ids: []`) is ignored
+    // so a signed-in user's own rows never leak into an open shared view.
+    if (event.share_ids !== undefined) {
+      for (const shareId of event.share_ids) {
+        const open = this.openShares.get(shareId);
+        if (open) {
+          this.applyItemForShare(open, event.entity, normalized);
+        }
+      }
+      return;
+    }
+
+    // Fallback when `share_ids` is absent (e.g., older server or unit-test stub):
+    // update only shares that already hold this item or target it directly.
+    for (const open of this.openShares.values()) {
+      const entityItems = open.itemsByEntity.get(event.entity);
+      if (
+        entityItems?.has(event.id) ||
+        (open.subscription.entity_type === event.entity &&
+          open.subscription.entity_id === event.id)
+      ) {
+        this.applyItemForShare(open, event.entity, normalized);
+      }
+    }
   }
 
-  private applyItem(
+  private applyItemForShare(
+    open: OpenShare,
     entity: string,
     item: Record<string, unknown> & { id: string; deleted_at?: string | null },
   ): void {
-    const items = this.itemsByEntity.get(entity) ?? new Map();
+    const items = open.itemsByEntity.get(entity) ?? new Map();
     if (item.deleted_at != null) {
       items.delete(item.id);
     } else {
       items.set(item.id, item);
     }
-    this.itemsByEntity.set(entity, items);
-    this.storeFor(entity).next([...items.values()]);
+    open.itemsByEntity.set(entity, items);
+    this.emitStore(entity);
+  }
+
+  private emitStore(entity: string): void {
+    const merged = new Map<string, Record<string, unknown>>();
+    for (const open of this.openShares.values()) {
+      const items = open.itemsByEntity.get(entity);
+      if (!items) continue;
+      for (const [id, item] of items) {
+        merged.set(id, item);
+      }
+    }
+    this.storeFor(entity).next([...merged.values()]);
+  }
+
+  private emitAllStores(): void {
+    for (const entity of this.stores.keys()) {
+      this.emitStore(entity);
+    }
   }
 
   private storeFor(entity: string): BehaviorSubject<Record<string, unknown>[]> {
@@ -167,12 +233,5 @@ export class ErnoSharedViewService implements OnDestroy {
       this.stores.set(entity, store);
     }
     return store;
-  }
-
-  private clearAll(): void {
-    this.itemsByEntity.clear();
-    for (const store of this.stores.values()) {
-      store.next([]);
-    }
   }
 }

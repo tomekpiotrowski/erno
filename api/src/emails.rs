@@ -263,7 +263,6 @@ mod tests {
             db: t.db.clone(),
             mailer: t.mailer.clone(),
             job_queue: t.job_queue.clone(),
-            sync_queue: crate::sync::queue::SyncQueue::mock(),
             sync_registry: std::sync::Arc::new(crate::sync::registry::SyncRegistry::new()),
             rate_limit_state: crate::rate_limiting::RateLimitState::new(
                 t.config.rate_limiting.clone(),

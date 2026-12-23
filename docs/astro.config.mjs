@@ -20,18 +20,21 @@ export default defineConfig({
           label: 'CLI',
           items: [
             { label: 'Overview', link: '/cli/' },
-            { label: 'Deploy', link: '/cli/deploy/' },
+            { label: 'Upgrade', link: '/cli/upgrade/' },
           ],
         },
         {
           label: 'API',
           items: [
             { label: 'Overview', link: '/api/' },
+            { label: 'Getting started', link: '/api/getting-started/' },
             {
               label: 'Core',
               items: [
                 { label: 'Boot & configuration', link: '/api/boot/' },
                 { label: 'Database', link: '/api/database/' },
+                { label: 'Web app hosting', link: '/api/web-app/' },
+                { label: 'Testing', link: '/api/testing/' },
               ],
             },
             {
@@ -63,7 +66,6 @@ export default defineConfig({
                 { label: 'Jobs', link: '/api/jobs/' },
                 { label: 'Email', link: '/api/email/' },
                 { label: 'Telemetry', link: '/api/telemetry/' },
-                { label: 'Admin console', link: '/api/console/' },
                 { label: 'Business stats', link: '/api/business-stats/' },
               ],
             },
@@ -76,25 +78,10 @@ export default defineConfig({
             { label: 'Authentication', link: '/app/authentication/' },
             { label: 'Sync', link: '/app/sync/' },
             { label: 'Realtime', link: '/app/realtime/' },
-            { label: 'File storage', link: '/app/storage/' },
             { label: 'Billing', link: '/app/billing/' },
             { label: 'Sharing', link: '/app/share/' },
             { label: 'Error reporting', link: '/app/error-reporting/' },
             { label: 'Devtools', link: '/app/devtools/' },
-          ],
-        },
-        {
-          label: 'Monitoring',
-          items: [
-            { label: 'Overview', link: '/monitoring/' },
-            { label: 'Error reporting', link: '/monitoring/error-reporting/' },
-            { label: 'Releases', link: '/monitoring/releases/' },
-            { label: 'Subsystem health', link: '/monitoring/subsystem-health/' },
-            { label: 'Uptime checks', link: '/monitoring/uptime/' },
-            { label: 'Alerts', link: '/monitoring/alerts/' },
-            { label: 'Status page', link: '/monitoring/status-page/' },
-            { label: 'Metrics', link: '/monitoring/metrics/' },
-            { label: 'Deployment', link: '/monitoring/deployment/' },
           ],
         },
         {

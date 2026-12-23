@@ -29,7 +29,6 @@ use crate::{
     },
     setup_tracing::setup_tracing_for_command,
     share::principal::Principal,
-    storage::delete_user_files_job::DeleteUserFilesJob,
     sync::registry::SyncRegistry,
     web_app::WebAssets,
 };
@@ -309,7 +308,6 @@ where
         job_registry.register_job::<CancelStripeSubscriptionJob<ExtraConfig>>();
         job_registry.register_job::<DeleteStripeCustomerJob<ExtraConfig>>();
     }
-    job_registry.register_job::<DeleteUserFilesJob<ExtraConfig>>();
     job_registry
         .register_job::<crate::storage::delete_record_attachments_job::DeleteRecordAttachmentsJob<ExtraConfig>>();
     job_registry

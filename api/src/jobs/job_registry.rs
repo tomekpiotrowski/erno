@@ -95,6 +95,14 @@ where
         self.jobs.get(r#type).map(|j| j.retry).unwrap_or_default()
     }
 
+    /// Snapshot of every registered job's retry/timeout overrides, keyed by job type.
+    pub(crate) fn all_retry_overrides(&self) -> HashMap<String, JobRetryOverrides> {
+        self.jobs
+            .iter()
+            .map(|(name, job)| ((*name).to_string(), job.retry))
+            .collect()
+    }
+
     /// Invoke the job's `on_permanent_failure` hook, if the job is registered.
     pub(crate) async fn run_permanent_failure_hook(
         &self,

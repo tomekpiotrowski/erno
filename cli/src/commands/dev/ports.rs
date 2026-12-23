@@ -24,9 +24,6 @@ pub fn discover_urls(root: &Path, sel: &ServiceSelection) -> DevUrls {
         api: sel.api.then_some(api_url),
         app: sel.app.then_some(app_url),
         www: sel.www.then_some(www_url),
-        // Filled in by `handle_dev`, but before the banner is pinned, since its
-        // height is fixed at that point.
-        admin: None,
         extra: Vec::new(),
     }
 }
@@ -47,9 +44,6 @@ pub fn ports_to_check(urls: &DevUrls, extras: &[super::selection::ExtraService])
     }
     if let Some(url) = &urls.www {
         ports.push(port_from_url(Some(url)).unwrap_or(4321));
-    }
-    if let Some(url) = &urls.admin {
-        ports.push(port_from_url(Some(url)).unwrap_or(4300));
     }
     for (_, url) in &urls.extra {
         if let Some(port) = port_from_url(Some(url)) {
@@ -224,7 +218,6 @@ port = 3005
             api: None,
             app: None,
             www: None,
-            admin: None,
             extra: vec![("tempo".into(), "http://localhost:3200".into())],
         };
         let extras = [super::super::selection::ExtraService {
@@ -262,7 +255,6 @@ port = 3005
             api: None,
             app: None,
             www: None,
-            admin: None,
             extra: vec![("local".into(), "http://localhost/tools/".into())],
         };
         assert!(ports_to_check(&urls, &[]).is_empty());

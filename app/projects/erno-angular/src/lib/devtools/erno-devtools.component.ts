@@ -43,7 +43,7 @@ import {
   syncTone,
 } from './erno-devtools.util';
 
-const VERSION = '0.0.1';
+const VERSION = '0.3.0';
 const POLL_MS = 4000;
 const NOTE_MS = 3000;
 
@@ -156,11 +156,13 @@ const NOTE_MS = 3000;
 
           <div class="foot">
             <span class="fnote">{{ footNote() }}</span>
-            <button type="button" class="secondary" (click)="clearAll()">Clear all</button>
+            @if (tab() === 'emails' || tab() === 'jobs' || tab() === 'sync') {
+              <button type="button" class="secondary" (click)="clearAll()">Clear all</button>
+            }
           </div>
         </div>
       } @else {
-        <button type="button" class="pill" [style.--health]="healthColor()" (click)="open.set(true)">
+        <button type="button" class="pill" [style.--health]="healthColor()" (click)="reopen()">
           <span class="health"></span>
           <span>Erno Devtools</span>
           <span class="pcnt">{{ pillCounts() }}</span>
@@ -390,11 +392,18 @@ export class ErnoDevtoolsComponent implements OnInit {
       this.lastSyncError.set(err);
     });
     this.refresh();
-    this.pollTimer = setInterval(() => this.refresh(), POLL_MS);
+    this.pollTimer = setInterval(() => {
+      if (this.open()) this.refresh();
+    }, POLL_MS);
     this.destroyRef.onDestroy(() => {
       if (this.pollTimer) clearInterval(this.pollTimer);
       if (this.noteTimer) clearTimeout(this.noteTimer);
     });
+  }
+
+  reopen(): void {
+    this.open.set(true);
+    this.refresh();
   }
 
   selectTab(tab: DevtoolsTab): void {
@@ -488,8 +497,9 @@ export class ErnoDevtoolsComponent implements OnInit {
           this.say('job history cleared');
         },
       });
-    } else {
-      this.say('status counters reset');
+    } else if (tab === 'sync') {
+      this.pushLog.set([]);
+      this.say('push log cleared');
     }
   }
 
@@ -517,6 +527,7 @@ export class ErnoDevtoolsComponent implements OnInit {
         });
         this.emails.set(newestFirst);
       },
+      error: () => undefined,
     });
   }
 
@@ -525,6 +536,7 @@ export class ErnoDevtoolsComponent implements OnInit {
       next: jobs => {
         this.jobs.set(jobs.map(j => ({ ...j, executions: j.executions ?? [] })));
       },
+      error: () => undefined,
     });
   }
 

@@ -24,13 +24,16 @@ pub struct RateLimitActionExt(pub RateLimitAction);
 /// could spoof `X-Forwarded-For` to bypass rate limiting entirely.
 fn extract_client_ip(req: &Request, trust_proxy: bool) -> Option<IpAddr> {
     if trust_proxy {
-        // X-Forwarded-For: client, proxy1, proxy2 — leftmost is the real client
+        // X-Forwarded-For: spoofed, ..., client — reverse proxies append the
+        // real peer IP on the right, so take the rightmost valid IP address.
         if let Some(ip) = req
             .headers()
             .get("X-Forwarded-For")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            .and_then(|s| {
+                s.rsplit(',')
+                    .find_map(|part| part.trim().parse::<IpAddr>().ok())
+            })
         {
             return Some(ip);
         }
@@ -79,10 +82,6 @@ pub async fn rate_limit_middleware(
         .unwrap_or_else(|| RateLimitAction::new("default"));
 
     tracing::Span::current().record("action", action.as_str());
-
-    if action.is_exempt() {
-        return next.run(req).await;
-    }
 
     // Check rate limit
     match state.check_rate_limit(ip, &action).await {
@@ -155,23 +154,5 @@ mod tests {
         assert_eq!(first.status(), StatusCode::OK);
         let second = app.oneshot(req("/x", "default")).await.unwrap();
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
-    }
-
-    #[tokio::test]
-    async fn otlp_auth_is_never_limited() {
-        let app = Router::new()
-            .route("/api/otlp/auth", get(|| async { "ok" }))
-            .layer(axum::middleware::from_fn_with_state(
-                state(1),
-                rate_limit_middleware,
-            ));
-        for _ in 0..5 {
-            let response = app
-                .clone()
-                .oneshot(req("/api/otlp/auth", RateLimitAction::OTLP_AUTH))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-        }
     }
 }

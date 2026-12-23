@@ -1,6 +1,6 @@
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Redirect, Response},
     Json,
 };
@@ -18,9 +18,11 @@ use crate::{
 
 use super::{
     providers::{OauthProfile, OauthProvider},
-    state::{sign_state, verify_state},
+    state::{constant_time_eq, sign_state_with_nonce, verify_state},
     upsert::{upsert_oauth_user, REGISTRATION_CLOSED},
 };
+
+const OAUTH_STATE_COOKIE: &str = "erno_oauth_state";
 
 /// `GET /api/auth/oauth/providers` — which social buttons the app should show.
 pub async fn oauth_providers<ExtraConfig>(State(app): State<App<ExtraConfig>>) -> impl IntoResponse
@@ -58,7 +60,7 @@ where
             .into_response();
     }
 
-    let state = sign_state(&app.config.auth.secret, provider);
+    let (state, nonce) = sign_state_with_nonce(&app.config.auth.secret, provider);
     let callback = format!(
         "{}/api/auth/oauth/{}/callback",
         app.config.api_url.trim_end_matches('/'),
@@ -121,7 +123,7 @@ where
                  client_id={client_id}\
                  &redirect_uri={callback}\
                  &response_type=code\
-                 &response_mode=query\
+                 &response_mode=form_post\
                  &scope=name%20email\
                  &state={state}"
             )
@@ -134,7 +136,15 @@ where
         &format!("redirect_uri={}", urlencoding_encode(&callback)),
     );
 
-    Redirect::temporary(&url).into_response()
+    // Bind the OAuth state nonce to this browser via an HttpOnly cookie so an
+    // attacker cannot initiate a login and feed their callback URL to a victim
+    // (login CSRF).
+    let mut response = Redirect::temporary(&url).into_response();
+    let cookie = build_state_cookie(&nonce, 600, provider, &app.config.api_url);
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().append(header::SET_COOKIE, val);
+    }
+    response
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,50 +158,95 @@ pub struct CallbackQuery {
 pub async fn oauth_callback<ExtraConfig>(
     State(app): State<App<ExtraConfig>>,
     Path(provider): Path<String>,
+    headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
 ) -> Response
 where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
+    handle_oauth_callback(app, provider, headers, q).await
+}
+
+/// `POST /api/auth/oauth/{provider}/callback` — required for Apple Sign In
+/// (`response_mode=form_post` when `name` or `email` scope is requested).
+pub async fn oauth_callback_post<ExtraConfig>(
+    State(app): State<App<ExtraConfig>>,
+    Path(provider): Path<String>,
+    headers: HeaderMap,
+    axum::Form(q): axum::Form<CallbackQuery>,
+) -> Response
+where
+    ExtraConfig: Clone + Send + Sync + 'static,
+{
+    handle_oauth_callback(app, provider, headers, q).await
+}
+
+async fn handle_oauth_callback<ExtraConfig>(
+    app: App<ExtraConfig>,
+    provider: String,
+    headers: HeaderMap,
+    q: CallbackQuery,
+) -> Response
+where
+    ExtraConfig: Clone + Send + Sync + 'static,
+{
+    let parsed_provider = provider.parse::<OauthProvider>().ok();
+    let clear_cookie = |mut resp: Response| -> Response {
+        if let Some(p) = parsed_provider {
+            let expired = build_state_cookie("", 0, p, &app.config.api_url);
+            if let Ok(val) = HeaderValue::from_str(&expired) {
+                resp.headers_mut().append(header::SET_COOKIE, val);
+            }
+        }
+        resp
+    };
+
     if let Some(err) = q.error {
-        return redirect_app_error(&app, &format!("oauth_error:{err}"));
+        return clear_cookie(redirect_app_error(&app, &format!("oauth_error:{err}")));
     }
 
-    let Ok(provider) = provider.parse::<OauthProvider>() else {
+    let Some(provider) = parsed_provider else {
         return redirect_app_error(&app, "unknown_provider");
     };
 
     let Some(state_raw) = q.state.as_deref() else {
-        return redirect_app_error(&app, "missing_state");
+        return clear_cookie(redirect_app_error(&app, "missing_state"));
     };
     let state = match verify_state(&app.config.auth.secret, state_raw) {
         Ok(s) => s,
-        Err(_) => return redirect_app_error(&app, "invalid_state"),
+        Err(_) => return clear_cookie(redirect_app_error(&app, "invalid_state")),
     };
     if state.provider != provider.as_str() {
-        return redirect_app_error(&app, "state_provider_mismatch");
+        return clear_cookie(redirect_app_error(&app, "state_provider_mismatch"));
+    }
+
+    // Verify that the browser completing the callback holds the exact state
+    // nonce issued by `/start` (blocks OAuth login CSRF).
+    let cookie_nonce = extract_cookie(&headers, OAUTH_STATE_COOKIE);
+    if !cookie_nonce.is_some_and(|c| constant_time_eq(c.as_bytes(), state.nonce.as_bytes())) {
+        return clear_cookie(redirect_app_error(&app, "invalid_state"));
     }
 
     let Some(code) = q.code.as_deref() else {
-        return redirect_app_error(&app, "missing_code");
+        return clear_cookie(redirect_app_error(&app, "missing_code"));
     };
 
     let profile = match exchange_code(&app, provider, code).await {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!("OAuth exchange failed for {provider}: {e}");
-            return redirect_app_error(&app, "exchange_failed");
+            return clear_cookie(redirect_app_error(&app, "exchange_failed"));
         }
     };
 
     let user = match upsert_oauth_user(&app, provider, &profile).await {
         Ok(u) => u,
         Err(e) if e == REGISTRATION_CLOSED => {
-            return redirect_app_error(&app, "registration_closed");
+            return clear_cookie(redirect_app_error(&app, "registration_closed"));
         }
         Err(e) => {
             tracing::warn!("OAuth upsert failed: {e}");
-            return redirect_app_error(&app, "upsert_failed");
+            return clear_cookie(redirect_app_error(&app, "upsert_failed"));
         }
     };
 
@@ -208,7 +263,7 @@ where
     .insert(&app.db)
     .await;
     if insert.is_err() {
-        return redirect_app_error(&app, "token_issue_failed");
+        return clear_cookie(redirect_app_error(&app, "token_issue_failed"));
     }
 
     let dest = format!(
@@ -216,7 +271,37 @@ where
         app.config.app_url().trim_end_matches('/'),
         provider.as_str()
     );
-    Redirect::temporary(&dest).into_response()
+    clear_cookie(Redirect::temporary(&dest).into_response())
+}
+
+fn build_state_cookie(value: &str, max_age: u64, provider: OauthProvider, api_url: &str) -> String {
+    let secure = api_url.starts_with("https://");
+    // Apple uses cross-site `POST` (`response_mode=form_post`), which requires
+    // `SameSite=None; Secure` so browsers send the binding cookie on the POST.
+    let same_site = if provider == OauthProvider::Apple && secure {
+        "None"
+    } else {
+        "Lax"
+    };
+    let secure_attr = if secure { "; Secure" } else { "" };
+    format!(
+        "{OAUTH_STATE_COOKIE}={value}; HttpOnly; Path=/api/auth/oauth; Max-Age={max_age}; SameSite={same_site}{secure_attr}"
+    )
+}
+
+fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    for raw in headers.get_all(header::COOKIE) {
+        let Ok(s) = raw.to_str() else { continue };
+        for part in s.split(';') {
+            let part = part.trim();
+            if let Some((k, v)) = part.split_once('=') {
+                if k.trim() == name {
+                    return Some(v.trim());
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Deserialize)]
@@ -259,8 +344,18 @@ where
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
-    // Consume the one-time code.
-    let _ = user_token::Entity::delete_by_id(row.id).exec(&app.db).await;
+    // Atomically consume the one-time code; reject concurrent replay.
+    match user_token::Entity::delete_by_id(row.id).exec(&app.db).await {
+        Ok(res) if res.rows_affected == 0 => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_code" })),
+            )
+                .into_response();
+        }
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Ok(_) => {}
+    }
 
     let user = match crate::database::models::user::Entity::find_by_id(row.user_id)
         .one(&app.db)
@@ -331,7 +426,10 @@ where
         app.config.api_url.trim_end_matches('/'),
         provider.as_str()
     );
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
 
     match provider {
         OauthProvider::Google => {
@@ -372,7 +470,7 @@ where
             Ok(OauthProfile {
                 subject: info["sub"].as_str().unwrap_or("").to_string(),
                 email: info["email"].as_str().unwrap_or("").to_string(),
-                email_verified: info["email_verified"].as_bool().unwrap_or(true),
+                email_verified: info["email_verified"].as_bool().unwrap_or(false),
             })
         }
         OauthProvider::Discord => {
@@ -439,9 +537,7 @@ where
                 .map_err(|e| e.to_string())?;
 
             let id_token = token_res["id_token"].as_str().ok_or("missing id_token")?;
-            // Decode JWT payload without full JWKS verify for first version;
-            // signature verification via Apple JWKS is the hardening follow-up.
-            let profile = decode_jwt_payload(id_token)?;
+            let profile = verify_apple_id_token(&client, id_token, &cfg.client_id).await?;
             let email = profile
                 .get("email")
                 .and_then(|v| v.as_str())
@@ -450,12 +546,13 @@ where
             let sub = profile
                 .get("sub")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
+                .filter(|s| !s.is_empty())
+                .ok_or("missing sub in apple id_token")?
                 .to_string();
             let email_verified = profile
                 .get("email_verified")
                 .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true")))
-                .unwrap_or(true);
+                .unwrap_or(false);
             Ok(OauthProfile {
                 subject: sub,
                 email,
@@ -497,16 +594,91 @@ fn apple_client_secret(cfg: &crate::config::AppleOauthConfig) -> Result<String, 
     encode(&header, &claims, &key).map_err(|e| e.to_string())
 }
 
-fn decode_jwt_payload(jwt: &str) -> Result<serde_json::Value, String> {
-    let parts: Vec<_> = jwt.split('.').collect();
-    if parts.len() < 2 {
-        return Err("malformed jwt".into());
+async fn verify_apple_id_token(
+    client: &reqwest::Client,
+    id_token: &str,
+    client_id: &str,
+) -> Result<serde_json::Value, String> {
+    use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
+
+    let header = decode_header(id_token).map_err(|e| format!("invalid apple jwt header: {e}"))?;
+    let kid = header
+        .kid
+        .as_deref()
+        .ok_or_else(|| "apple id_token missing kid".to_string())?;
+
+    let jwks: JwkSet = client
+        .get("https://appleid.apple.com/auth/keys")
+        .send()
+        .await
+        .map_err(|e| format!("apple jwks fetch failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("apple jwks status error: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("apple jwks decode failed: {e}"))?;
+
+    let jwk = jwks
+        .find(kid)
+        .ok_or_else(|| format!("apple jwk not found for kid {kid}"))?;
+    let decoding_key = DecodingKey::from_jwk(jwk).map_err(|e| format!("invalid apple jwk: {e}"))?;
+
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.set_issuer(&["https://appleid.apple.com"]);
+    validation.set_audience(&[client_id]);
+
+    let token_data = decode::<serde_json::Value>(id_token, &decoding_key, &validation)
+        .map_err(|e| format!("apple id_token verification failed: {e}"))?;
+    Ok(token_data.claims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::oauth::state::sign_state_with_nonce;
+    use crate::database::migrations::Migrator;
+    use crate::tests::{no_fixtures, setup_test, test_boot};
+    use axum::Router;
+
+    fn empty_router(_app: App) -> Router {
+        Router::new()
     }
-    let payload =
-        base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, parts[1])
-            .or_else(|_| {
-                base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE, parts[1])
-            })
-            .map_err(|e| e.to_string())?;
-    serde_json::from_slice(&payload).map_err(|e| e.to_string())
+
+    #[tokio::test]
+    async fn callback_rejects_missing_or_mismatched_state_cookie() {
+        let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+        let (signed_state, _nonce) =
+            sign_state_with_nonce(&t.app().config.auth.secret, OauthProvider::Google);
+
+        // No cookie at all (victim clicked attacker's callback link).
+        let res = t
+            .server
+            .get(&format!(
+                "/api/auth/oauth/google/callback?code=fake&state={signed_state}"
+            ))
+            .await;
+        assert_eq!(res.status_code(), StatusCode::TEMPORARY_REDIRECT);
+        let location = res.header("location");
+        let loc = location.to_str().unwrap();
+        assert!(
+            loc.contains("error=invalid_state"),
+            "expected invalid_state redirect, got {loc}"
+        );
+
+        // Wrong nonce cookie.
+        let res = t
+            .server
+            .get(&format!(
+                "/api/auth/oauth/google/callback?code=fake&state={signed_state}"
+            ))
+            .add_header(header::COOKIE, "erno_oauth_state=wrong-nonce")
+            .await;
+        assert_eq!(res.status_code(), StatusCode::TEMPORARY_REDIRECT);
+        let location = res.header("location");
+        let loc = location.to_str().unwrap();
+        assert!(
+            loc.contains("error=invalid_state"),
+            "expected invalid_state redirect on mismatched cookie, got {loc}"
+        );
+    }
 }

@@ -16,7 +16,6 @@ use uuid::Uuid;
 use crate::config::{StorageBackend, StorageConfig};
 
 pub mod delete_record_attachments_job;
-pub mod delete_user_files_job;
 pub mod error;
 pub mod local;
 pub mod models;
@@ -293,11 +292,7 @@ impl FileStorage {
             "backend",
             self.backend_name(),
         );
-        metrics::counter!("erno_storage_uploaded_bytes_total",
-            "backend" => self.backend_name(),
-        )
-        .increment(data.len() as u64);
-
+        let byte_len = data.len() as u64;
         let result = match self {
             Self::Local(s) => s.upload(key, data, content_type).await,
             #[cfg(feature = "s3")]
@@ -308,6 +303,12 @@ impl FileStorage {
             }
         };
         timer.finish(&result);
+        if result.is_ok() {
+            metrics::counter!("erno_storage_uploaded_bytes_total",
+                "backend" => self.backend_name(),
+            )
+            .increment(byte_len);
+        }
         result
     }
 }

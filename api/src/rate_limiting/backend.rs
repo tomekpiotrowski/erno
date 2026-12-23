@@ -41,12 +41,16 @@ pub trait RateLimitBackend: Send + Sync {
     ) -> Result<(), Duration>;
 }
 
+/// Maximum penalty duration from exponential backoff (24 hours).
+const MAX_BACKOFF_SECS: u64 = 86_400;
+
 /// Per-client sliding-window state tracked by [`InMemoryBackend`].
 #[derive(Debug, Clone)]
 pub(super) struct ClientState {
     requests: Vec<Instant>,
     violations: u32,
     blocked_until: Option<Instant>,
+    last_block_end: Option<Instant>,
 }
 
 impl ClientState {
@@ -55,6 +59,7 @@ impl ClientState {
             requests: Vec::new(),
             violations: 0,
             blocked_until: None,
+            last_block_end: None,
         }
     }
 
@@ -68,9 +73,10 @@ impl ClientState {
         None
     }
 
-    fn cleanup_expired(&mut self, window: Duration) {
-        let cutoff = Instant::now() - window;
-        self.requests.retain(|&t| t > cutoff);
+    fn cleanup_expired(&mut self, now: Instant, window: Duration) {
+        if let Some(cutoff) = now.checked_sub(window) {
+            self.requests.retain(|&t| t > cutoff);
+        }
     }
 
     pub(super) fn record_request(
@@ -80,13 +86,6 @@ impl ClientState {
     ) -> Option<Duration> {
         let now = Instant::now();
 
-        // Reset violations once the block has fully expired so past incidents don't
-        // cause unbounded penalty escalation for legitimate users.
-        if self.blocked_until.is_some_and(|t| now >= t) {
-            self.violations = 0;
-            self.blocked_until = None;
-        }
-
         let max_window = limit
             .tiers
             .iter()
@@ -94,17 +93,45 @@ impl ClientState {
             .max()
             .unwrap_or(Duration::from_secs(60));
 
-        self.cleanup_expired(max_window);
+        // Clear an expired block, but only reset the violation counter once the
+        // client has stayed clean for a full `max_window` after the block ended.
+        if let Some(end) = self.blocked_until {
+            if now >= end {
+                self.blocked_until = None;
+                self.last_block_end = Some(end);
+            }
+        }
+        if let Some(last_end) = self.last_block_end {
+            if now.saturating_duration_since(last_end) >= max_window {
+                self.violations = 0;
+                self.last_block_end = None;
+            }
+        }
+
+        self.cleanup_expired(now, max_window);
+
+        let safe_multiplier = if backoff_multiplier.is_finite() && backoff_multiplier >= 1.0 {
+            backoff_multiplier
+        } else {
+            1.0
+        };
 
         for tier in &limit.tiers {
             let window = Duration::from_secs(tier.window_secs);
-            let cutoff = now - window;
-            let count = self.requests.iter().filter(|&&t| t > cutoff).count();
+            let count = match now.checked_sub(window) {
+                Some(cutoff) => self.requests.iter().filter(|&&t| t > cutoff).count(),
+                None => self.requests.len(),
+            };
 
             if count >= tier.max_requests as usize {
-                self.violations += 1;
-                let base = Duration::from_secs(tier.window_secs);
-                let penalty = base.mul_f64(backoff_multiplier.powi(self.violations as i32 - 1));
+                self.violations = self.violations.saturating_add(1);
+                let exp = i32::try_from(self.violations.saturating_sub(1))
+                    .unwrap_or(20)
+                    .min(20);
+                let factor = safe_multiplier.powi(exp);
+                let penalty_secs = (tier.window_secs as f64 * factor)
+                    .clamp(tier.window_secs as f64, MAX_BACKOFF_SECS as f64);
+                let penalty = Duration::from_secs_f64(penalty_secs);
                 self.blocked_until = Some(now + penalty);
 
                 warn!(
@@ -153,10 +180,13 @@ impl InMemoryBackend {
     /// Remove entries for clients that haven't made a request in the last hour
     /// and are no longer blocked. Call this periodically to bound memory usage.
     pub fn cleanup_expired_entries(&self) {
-        let cutoff = Instant::now() - Duration::from_secs(3600);
+        let now = Instant::now();
+        let Some(cutoff) = now.checked_sub(Duration::from_secs(3600)) else {
+            return;
+        };
         self.clients.retain(|_key, client| {
             if let Some(blocked_until) = client.blocked_until {
-                if Instant::now() < blocked_until {
+                if now < blocked_until {
                     return true;
                 }
             }
@@ -276,13 +306,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_violations_reset_after_block_expires() {
-        use std::thread;
-
+    async fn test_exponential_backoff_and_reset_after_clean_window() {
         let backend = InMemoryBackend::new();
         let limit = make_limit(1, 2); // 1s window, max 2
 
-        // Hit the limit → violations = 1, penalty = 1s
+        // First violation -> violations = 1, penalty = 1s * 2^0 = 1s
         assert!(backend
             .check_rate_limit("ip/test", &limit, 2.0)
             .await
@@ -291,33 +319,54 @@ mod tests {
             .check_rate_limit("ip/test", &limit, 2.0)
             .await
             .is_ok());
+        let first_err = backend
+            .check_rate_limit("ip/test", &limit, 2.0)
+            .await
+            .unwrap_err();
+        assert!(first_err.as_secs() <= 1);
+
+        // Wait just past the 1s block (not yet a clean 1s window after block expiry).
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        // Re-offending immediately escalates backoff -> violations = 2, penalty = 1s * 2^1 = 2s.
         assert!(backend
             .check_rate_limit("ip/test", &limit, 2.0)
             .await
-            .is_err());
-
-        // Wait for block to expire
-        thread::sleep(Duration::from_millis(1100));
-
-        // First request after expiry should succeed and reset violations
+            .is_ok());
+        assert!(backend
+            .check_rate_limit("ip/test", &limit, 2.0)
+            .await
+            .is_ok());
+        let second_err = backend
+            .check_rate_limit("ip/test", &limit, 2.0)
+            .await
+            .unwrap_err();
         assert!(
-            backend
-                .check_rate_limit("ip/test", &limit, 2.0)
-                .await
-                .is_ok(),
-            "First request after block should succeed"
+            second_err >= Duration::from_millis(1500),
+            "Repeat violation should escalate backoff penalty, got {:?}",
+            second_err
         );
 
-        // Hit the limit again — penalty should be back to 1s (violations reset to 0)
+        // Wait for the 2s block to expire PLUS one clean 1s window (3.2s total).
+        tokio::time::sleep(Duration::from_millis(3200)).await;
+
+        // Violations have reset -> next violation is back to the base 1s penalty.
         assert!(backend
             .check_rate_limit("ip/test", &limit, 2.0)
             .await
             .is_ok());
-        let err = backend.check_rate_limit("ip/test", &limit, 2.0).await;
-        assert!(err.is_err());
+        assert!(backend
+            .check_rate_limit("ip/test", &limit, 2.0)
+            .await
+            .is_ok());
+        let reset_err = backend
+            .check_rate_limit("ip/test", &limit, 2.0)
+            .await
+            .unwrap_err();
         assert!(
-            err.unwrap_err().as_secs() <= 1,
-            "Penalty should be base window, not doubled"
+            reset_err.as_secs() <= 1,
+            "Penalty should reset to base window after a clean window, got {:?}",
+            reset_err
         );
     }
 }

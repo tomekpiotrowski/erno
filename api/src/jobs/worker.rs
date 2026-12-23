@@ -1,10 +1,13 @@
 use chrono::NaiveDateTime;
+use futures_util::FutureExt;
+use sea_orm::sea_query::{Expr, LockBehavior, LockType};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
-use sqlx::postgres::PgListener;
+use std::panic::AssertUnwindSafe;
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn, Instrument};
 
@@ -25,35 +28,27 @@ use crate::{
 use super::job_registry::{JobRegistry, JobRetryOverrides};
 
 const POLL_INTERVAL_SECS: u64 = 30;
+/// Maximum retry backoff delay (7 days) to prevent integer/chrono overflow.
+const MAX_RETRY_DELAY_SECS: u64 = 7 * 86_400;
 
 pub async fn worker<ExtraConfig>(
     worker_instance_name: &str,
     worker_config: &WorkerQueueConfig,
     app: App<ExtraConfig>,
     job_registry: &JobRegistry<ExtraConfig>,
+    mut wakeup: broadcast::Receiver<()>,
     shutdown: &crate::shutdown::Shutdown,
 ) -> Result<(), DbErr>
 where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
-    let sqlx_pool = app.db.get_postgres_connection_pool();
-    let mut listener = PgListener::connect_with(sqlx_pool)
-        .await
-        .map_err(|e| DbErr::Custom(e.to_string()))?;
-    listener
-        .listen("job_new")
-        .await
-        .map_err(|e| DbErr::Custom(e.to_string()))?;
+    let mut shutdown_wait = shutdown.clone();
     info!(
-        "Worker '{}' listening for instant job notifications",
+        "Worker '{}' listening for job notifications",
         worker_instance_name
     );
 
     loop {
-        // Stop claiming new work once shutdown starts. Checked here rather than
-        // mid-job on purpose: a job interrupted after being claimed is left in
-        // `running` and stays invisible until the stuck-job sweeper reclaims
-        // it, so finishing the one in hand is always better than abandoning it.
         if shutdown.is_shutting_down() {
             info!(
                 "Worker '{}' stopping: no new jobs will be claimed",
@@ -71,7 +66,6 @@ where
             let job_option = claim_oldest_viable_job(worker_config, &app.db).await?;
 
             let Some(job) = job_option else {
-                // No more jobs available
                 if jobs_processed > 0 {
                     debug!(
                         "Worker '{}' processed {} job(s), queue drained",
@@ -88,7 +82,6 @@ where
                 status = job.status,
             );
 
-            // Execute the job
             execute_and_update_job(
                 &job,
                 worker_config,
@@ -101,23 +94,33 @@ where
             jobs_processed += 1;
         }
 
-        // Wait for NOTIFY or periodic timeout as a safety net
-        match timeout(Duration::from_secs(POLL_INTERVAL_SECS), listener.recv()).await {
-            Ok(Ok(_)) => {
-                debug!(
-                    "Worker '{}' received job notification",
+        // Wait for shared NOTIFY wakeup, periodic safety-net poll, or shutdown.
+        tokio::select! {
+            _ = shutdown_wait.recv() => {
+                info!(
+                    "Worker '{}' stopping on shutdown signal",
                     worker_instance_name
                 );
+                return Ok(());
             }
-            Ok(Err(e)) => {
-                error!("Worker '{}' PgListener error: {}", worker_instance_name, e);
-                return Err(DbErr::Custom(e.to_string()));
-            }
-            Err(_) => {
-                debug!(
-                    "Worker '{}' polling (no notifications for {}s)",
-                    worker_instance_name, POLL_INTERVAL_SECS
-                );
+            recv = timeout(Duration::from_secs(POLL_INTERVAL_SECS), wakeup.recv()) => {
+                match recv {
+                    Ok(Ok(())) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                        debug!(
+                            "Worker '{}' received job notification",
+                            worker_instance_name
+                        );
+                    }
+                    Ok(Err(broadcast::error::RecvError::Closed)) => {
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        debug!(
+                            "Worker '{}' polling (no notifications for {}s)",
+                            worker_instance_name, POLL_INTERVAL_SECS
+                        );
+                    }
+                }
             }
         }
     }
@@ -178,14 +181,29 @@ where
     let start_time = Instant::now();
     let timeout_duration = Duration::from_secs(u64::from(resolved.job_timeout));
 
-    let result = (timeout(timeout_duration, async {
-        job_registry
-            .execute(app, &job_model.r#type, &job_model.arguments)
-            .await
-    })
+    let result = match timeout(
+        timeout_duration,
+        AssertUnwindSafe(job_registry.execute(app, &job_model.r#type, &job_model.arguments))
+            .catch_unwind(),
+    )
     .instrument(span.clone())
-    .await)
-        .unwrap_or(JobResult::TimedOut);
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(panic_payload)) => {
+            let msg = panic_payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| panic_payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic payload".to_string());
+            error!(
+                "💥 Worker '{}' caught panic in job {}({}): {}",
+                worker_instance_name, job_model.r#type, job_model.id, msg
+            );
+            JobResult::Failed(JobError::FailPermanently(format!("Job panicked: {msg}")))
+        }
+        Err(_) => JobResult::TimedOut,
+    };
 
     let execution_duration = start_time.elapsed();
 
@@ -294,7 +312,7 @@ async fn claim_oldest_viable_job(
         )
         .order_by_asc(job::Column::CreatedAt) // Select oldest job first
         .limit(1)
-        .lock_exclusive()
+        .lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
         .one(&txn)
         .await?;
 
@@ -347,48 +365,88 @@ async fn update_job_after_execution(
         created_at: sea_orm::Set(now),
     };
 
-    job_execution_active_model.insert(db).await?;
+    let txn = db.begin().await?;
 
-    match execution_result {
+    // Apply the status transition with an optimistic CAS guard
+    // (`WHERE id = $1 AND status = 'running' AND retry_count = $expected`) so
+    // a stale worker finishing after stuck-job recovery can never clobber the
+    // job's newer status or retry_count.
+    let (applied, permanently_failed) = match execution_result {
         JobResult::Completed => {
-            // Job succeeded - mark as completed
-            info!(
-                "✅ Worker '{worker_instance_name}' completed job {}({}) created at {} in {:?}",
-                job_model.r#type, job_model.id, job_model.created_at, execution_duration
-            );
-            let mut active_job: job::ActiveModel = job_model.clone().into();
-            active_job.status = sea_orm::Set(JobStatus::Completed);
-            active_job.update(db).await?;
-            Ok(false)
+            let mut update = JobEntity::update_many()
+                .col_expr(job::Column::Status, Expr::value(JobStatus::Completed))
+                .col_expr(job::Column::UpdatedAt, Expr::value(now))
+                .filter(job::Column::Id.eq(job_model.id))
+                .filter(job::Column::Status.eq(JobStatus::Running))
+                .filter(job::Column::RetryCount.eq(job_model.retry_count));
+            if let Some(scrubbed) = scrub_sensitive_job_args(&job_model.arguments) {
+                update = update.col_expr(job::Column::Arguments, Expr::value(scrubbed));
+            }
+            let res = update.exec(&txn).await?;
+            if res.rows_affected > 0 {
+                info!(
+                    "✅ Worker '{worker_instance_name}' completed job {}({}) created at {} in {:?}",
+                    job_model.r#type, job_model.id, job_model.created_at, execution_duration
+                );
+            }
+            (res.rows_affected > 0, false)
         }
         result => {
-            // Job failed - handle retry logic
             let current_retry_count = job_model.retry_count;
             handle_job_failure(
                 job_model,
                 result,
                 current_retry_count,
                 resolved,
-                db,
+                &txn,
                 worker_instance_name,
                 execution_duration,
+                now,
             )
-            .await
+            .await?
         }
+    };
+
+    if !applied {
+        warn!(
+            "⚠️ Worker '{worker_instance_name}' skipped stale update for job {}({}) (attempt {} was already recovered or reassigned)",
+            job_model.r#type, job_model.id, job_model.retry_count
+        );
+        txn.rollback().await?;
+        return Ok(false);
     }
+
+    job_execution_active_model.insert(&txn).await?;
+    txn.commit().await?;
+    Ok(permanently_failed)
 }
 
-/// Schedules a retry or marks the job permanently failed. Returns `true` when the
-/// job was marked permanently failed.
-async fn handle_job_failure(
+fn scrub_sensitive_job_args(args: &serde_json::Value) -> Option<serde_json::Value> {
+    let obj = args.as_object()?;
+    if !obj.contains_key("raw_token") {
+        return None;
+    }
+    let mut cleaned = obj.clone();
+    cleaned.insert(
+        "raw_token".to_string(),
+        serde_json::Value::String("[REDACTED]".to_string()),
+    );
+    Some(serde_json::Value::Object(cleaned))
+}
+
+/// Schedules a retry or marks the job permanently failed using an optimistic
+/// CAS guard. Returns `(applied, permanently_failed)`.
+#[allow(clippy::too_many_arguments)]
+async fn handle_job_failure<C: ConnectionTrait>(
     job_model: &job::Model,
     result: &JobResult,
     current_retry_count: i32,
     resolved: &ResolvedRetryConfig,
-    db: &DatabaseConnection,
+    db: &C,
     worker_instance_name: &str,
     execution_duration: Duration,
-) -> Result<bool, DbErr> {
+    now: NaiveDateTime,
+) -> Result<(bool, bool), DbErr> {
     let should_retry = match result {
         JobResult::Failed(JobError::FailPermanently(_)) => false,
         JobResult::Failed(JobError::TryAgainLater(_)) | JobResult::TimedOut => {
@@ -403,68 +461,93 @@ async fn handle_job_failure(
             JobResult::TimedOut => "Timed out".to_string(),
             _ => "Unknown error".to_string(),
         };
-        warn!(
-            "⚠️ Worker '{worker_instance_name}' retrying job {}({}) after {:?}: {}",
-            job_model.r#type, job_model.id, execution_duration, msg
-        );
 
-        // Schedule for retry
         let next_execution_at = calculate_next_retry_time(current_retry_count, resolved);
-
-        update_job_for_retry(job_model, next_execution_at, current_retry_count + 1, db).await?;
-        Ok(false)
+        let applied = update_job_for_retry(
+            job_model,
+            next_execution_at,
+            current_retry_count + 1,
+            now,
+            db,
+        )
+        .await?;
+        if applied {
+            warn!(
+                "⚠️ Worker '{worker_instance_name}' retrying job {}({}) after {:?}: {}",
+                job_model.r#type, job_model.id, execution_duration, msg
+            );
+        }
+        Ok((applied, false))
     } else {
         let msg = match result {
             JobResult::Failed(e) => format!("{e}"),
             JobResult::TimedOut => "Timed out".to_string(),
             _ => "Unknown error".to_string(),
         };
-        error!(
-            "❌ Worker '{worker_instance_name}' failed job {}({}) in {:?}: {}",
-            job_model.r#type, job_model.id, execution_duration, msg
-        );
 
-        update_job_as_permanently_failed(job_model, result, db).await?;
-        Ok(true)
+        let applied = update_job_as_permanently_failed(job_model, result, now, db).await?;
+        if applied {
+            error!(
+                "❌ Worker '{worker_instance_name}' failed job {}({}) in {:?}: {}",
+                job_model.r#type, job_model.id, execution_duration, msg
+            );
+        }
+        Ok((applied, applied))
     }
 }
 
-async fn update_job_for_retry(
+async fn update_job_for_retry<C: ConnectionTrait>(
     job_model: &job::Model,
     next_execution_at: NaiveDateTime,
     retry_count: i32,
-    db: &DatabaseConnection,
-) -> Result<(), DbErr> {
-    let mut active_model: job::ActiveModel = job_model.clone().into();
-    active_model.status = sea_orm::Set(JobStatus::PendingRetry);
-    active_model.retry_count = sea_orm::Set(retry_count);
-    active_model.next_execution_at = sea_orm::Set(Some(next_execution_at));
-    active_model.update(db).await?;
-    Ok(())
+    now: NaiveDateTime,
+    db: &C,
+) -> Result<bool, DbErr> {
+    let res = JobEntity::update_many()
+        .col_expr(job::Column::Status, Expr::value(JobStatus::PendingRetry))
+        .col_expr(job::Column::RetryCount, Expr::value(retry_count))
+        .col_expr(
+            job::Column::NextExecutionAt,
+            Expr::value(Some(next_execution_at)),
+        )
+        .col_expr(job::Column::UpdatedAt, Expr::value(now))
+        .filter(job::Column::Id.eq(job_model.id))
+        .filter(job::Column::Status.eq(JobStatus::Running))
+        .filter(job::Column::RetryCount.eq(job_model.retry_count))
+        .exec(db)
+        .await?;
+    Ok(res.rows_affected > 0)
 }
 
-async fn update_job_as_permanently_failed(
+async fn update_job_as_permanently_failed<C: ConnectionTrait>(
     job_model: &job::Model,
     result: &JobResult,
-    db: &DatabaseConnection,
-) -> Result<(), DbErr> {
-    let mut active_model: job::ActiveModel = job_model.clone().into();
-    active_model.status = sea_orm::Set(match result {
+    now: NaiveDateTime,
+    db: &C,
+) -> Result<bool, DbErr> {
+    let status = match result {
         JobResult::Failed(_) | JobResult::TimedOut => JobStatus::Failed,
         JobResult::Completed => JobStatus::Completed, // Should not happen in this context
-    });
-    active_model.update(db).await?;
-    Ok(())
+    };
+    let res = JobEntity::update_many()
+        .col_expr(job::Column::Status, Expr::value(status))
+        .col_expr(job::Column::UpdatedAt, Expr::value(now))
+        .filter(job::Column::Id.eq(job_model.id))
+        .filter(job::Column::Status.eq(JobStatus::Running))
+        .filter(job::Column::RetryCount.eq(job_model.retry_count))
+        .exec(db)
+        .await?;
+    Ok(res.rows_affected > 0)
 }
 
 fn calculate_next_retry_time(retry_count: i32, resolved: &ResolvedRetryConfig) -> NaiveDateTime {
-    let delay_seconds = resolved.base_retry_delay_seconds
-        * resolved
-            .retry_backoff_multiplier
-            .pow(retry_count.try_into().unwrap_or(5));
-
-    let delay_seconds_i64 = delay_seconds.try_into().unwrap_or(i64::MAX);
-    chrono::Utc::now().naive_utc() + chrono::Duration::seconds(delay_seconds_i64)
+    let exp = u32::try_from(retry_count.max(0)).unwrap_or(0).min(30);
+    let factor = resolved.retry_backoff_multiplier.saturating_pow(exp);
+    let delay_seconds = resolved
+        .base_retry_delay_seconds
+        .saturating_mul(factor)
+        .min(MAX_RETRY_DELAY_SECS);
+    chrono::Utc::now().naive_utc() + chrono::Duration::seconds(delay_seconds as i64)
 }
 
 // Execution is provided by the application via the `executor` function parameter.
@@ -589,7 +672,6 @@ mod tests {
             db: t.db.clone(),
             mailer: t.mailer.clone(),
             job_queue: t.job_queue.clone(),
-            sync_queue: crate::sync::queue::SyncQueue::mock(),
             sync_registry: Arc::new(crate::sync::registry::SyncRegistry::new()),
             rate_limit_state: crate::rate_limiting::RateLimitState::new(
                 t.config.rate_limiting.clone(),

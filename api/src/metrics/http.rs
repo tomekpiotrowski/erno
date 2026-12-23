@@ -10,12 +10,27 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::tracing_otel::{HeaderExtractor, HeaderInjector};
 
+struct InFlightGuard;
+
+impl InFlightGuard {
+    fn new() -> Self {
+        metrics::gauge!("http_requests_in_flight").increment(1.0);
+        Self
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        metrics::gauge!("http_requests_in_flight").decrement(1.0);
+    }
+}
+
 pub async fn metrics_middleware(req: Request, next: Next) -> Response {
     let path = req
         .extensions()
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_owned())
-        .unwrap_or_else(|| req.uri().path().to_owned());
+        .unwrap_or_else(|| "<unmatched>".to_owned());
     let method = req.method().as_str().to_owned();
     let parent = global::get_text_map_propagator(|propagator| {
         propagator.extract(&HeaderExtractor(req.headers()))
@@ -34,12 +49,12 @@ pub async fn metrics_middleware(req: Request, next: Next) -> Response {
     let _ = span.set_parent(parent);
 
     async move {
-        metrics::gauge!("http_requests_in_flight").increment(1.0);
+        let _in_flight = InFlightGuard::new();
         let start = Instant::now();
 
         let mut response = next.run(req).await;
 
-        metrics::gauge!("http_requests_in_flight").decrement(1.0);
+        drop(_in_flight);
         let duration = start.elapsed().as_secs_f64();
         let status_code = response.status().as_u16();
         let status = status_code.to_string();

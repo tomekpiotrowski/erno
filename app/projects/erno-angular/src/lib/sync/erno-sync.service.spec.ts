@@ -300,4 +300,44 @@ describe('ErnoSyncService', () => {
     second.flush(emptyDelta());
     await reset;
   });
+
+  it('applies owned pushes without advancing lastSyncSeq and skips share-only pushes', async () => {
+    const applied: string[] = [];
+    registerTodo(async (item) => {
+      applied.push(item.id);
+    });
+
+    const started = service.start();
+    await flush();
+    http.expectOne((r) => r.url === DELTA_URL).flush(emptyDelta());
+    await started;
+
+    dbStub.setLastSyncSeq.mockClear();
+
+    // Owned push with a gap on the global clock: applies without mutating cursor or re-pulling.
+    realtimeEvents.next({
+      entity: 'todos',
+      id: 'owned-1',
+      sync_seq: 42,
+      deleted: false,
+      data: { id: 'owned-1' },
+      owned: true,
+      share_ids: [],
+    });
+    // Share-only push: must not enter the private IndexedDB handler.
+    realtimeEvents.next({
+      entity: 'todos',
+      id: 'shared-1',
+      sync_seq: 43,
+      deleted: false,
+      data: { id: 'shared-1' },
+      owned: false,
+      share_ids: ['share-a'],
+    });
+    await flush();
+
+    expect(applied).toEqual(['owned-1']);
+    expect(dbStub.setLastSyncSeq).not.toHaveBeenCalled();
+    http.expectNone(DELTA_URL);
+  });
 });

@@ -15,18 +15,14 @@ use super::handlers::{
     resend_verification::resend_verification,
     verify_email::verify_email,
 };
-use super::oauth::{oauth_callback, oauth_exchange, oauth_providers, oauth_start};
+use super::oauth::{
+    oauth_callback, oauth_callback_post, oauth_exchange, oauth_providers, oauth_start,
+};
 
 /// Returns a router with all auth endpoints mounted under `/auth/`.
 ///
-/// Mount this in your `app_router` function:
-/// ```rust,ignore
-/// fn app_router(app: App) -> Router {
-///     Router::new()
-///         .merge(erno::auth::auth_router(app))
-///         .route("/posts", get(list_posts))
-/// }
-/// ```
+/// Automatically mounted under `/api` by `erno::router::router`. Do not merge
+/// this manually in your `app_router` or Axum will panic on duplicate routes.
 pub fn auth_router<ExtraConfig>(app: App<ExtraConfig>) -> Router
 where
     ExtraConfig: Clone + Send + Sync + 'static,
@@ -56,7 +52,7 @@ where
         )
         .route(
             "/auth/oauth/{provider}/callback",
-            get(oauth_callback::<ExtraConfig>),
+            get(oauth_callback::<ExtraConfig>).post(oauth_callback_post::<ExtraConfig>),
         )
         .route("/auth/oauth/exchange", post(oauth_exchange::<ExtraConfig>))
         // Account deletion is mounted at the top level (`/api/account`), not under `/auth`.

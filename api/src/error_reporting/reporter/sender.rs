@@ -318,8 +318,8 @@ async fn deliver(
             }
             Disposition::Discard => {
                 // The collector will never accept this payload; retrying it
-                // would be a permanent hot loop.
-                breaker.record_success();
+                // would be a permanent hot loop. Do not reset the circuit
+                // breaker: 401/403/400 is not a healthy delivery.
                 metrics::counter!("erno_error_reports_dropped_total", "reason" => "rejected")
                     .increment(count);
                 return;

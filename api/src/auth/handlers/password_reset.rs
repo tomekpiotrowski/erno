@@ -1,17 +1,17 @@
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::Deserialize;
 use validator::Validate;
 
 use crate::{
     api::validated_json::ValidatedJson,
     app::App,
-    auth::handlers::issue_token_pair,
+    auth::handlers::issue_token_pair_with_conn,
     database::models::{user, user_token, user_token_type::UserTokenType},
     jobs::send_password_reset_email_job::{SendPasswordResetEmailArgs, SendPasswordResetEmailJob},
-    password::hash_password,
+    password::hash_password_async,
     token::{generate_secure_token, hash_token},
 };
 
@@ -35,8 +35,9 @@ where
     )
         .into_response();
 
+    let email = body.email.trim().to_lowercase();
     let user = user::Entity::find()
-        .filter(user::Column::Email.eq(&body.email))
+        .filter(user::Column::Email.eq(&email))
         .one(&app.db)
         .await;
 
@@ -96,15 +97,24 @@ where
 
     let user_id = token_row.user_id;
 
-    // Atomically claim all password-reset tokens for this user. If rows_affected == 0
-    // a concurrent request already consumed them — treat as expired/invalid.
-    let delete_result = user_token::Entity::delete_many()
-        .filter(user_token::Column::UserId.eq(user_id))
-        .filter(user_token::Column::TokenType.eq(UserTokenType::PasswordReset))
-        .exec(&app.db)
-        .await;
+    // Hash the new password BEFORE starting the transaction or consuming the
+    // reset token so Argon2 CPU work never holds a DB transaction open and a
+    // hashing failure leaves the reset link intact.
+    let new_hash = match hash_password_async(body.new_password).await {
+        Ok(h) => h,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
 
-    match delete_result {
+    let Ok(txn) = app.db.begin().await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    // Atomically consume this specific reset token inside the transaction. If
+    // a concurrent request already consumed it, rollback and return 422.
+    match user_token::Entity::delete_by_id(token_row.id)
+        .exec(&txn)
+        .await
+    {
         Ok(r) if r.rows_affected == 0 => {
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -116,44 +126,78 @@ where
         Ok(_) => {}
     }
 
-    let new_hash = match hash_password(&body.new_password) {
-        Ok(h) => h,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-
-    let user_update = user::ActiveModel {
-        id: Set(user_id),
-        password_hash: Set(Some(new_hash)),
-        ..Default::default()
-    };
-    if user_update.update(&app.db).await.is_err() {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-
-    // Invalidate all outstanding sessions by bumping the token version.
-    if user::Entity::update_many()
-        .col_expr(
-            user::Column::TokenVersion,
-            Expr::col(user::Column::TokenVersion).add(1),
-        )
-        .filter(user::Column::Id.eq(user_id))
-        .exec(&app.db)
+    // Remove any other outstanding password-reset tokens for this user.
+    if user_token::Entity::delete_many()
+        .filter(user_token::Column::UserId.eq(user_id))
+        .filter(user_token::Column::TokenType.eq(UserTokenType::PasswordReset))
+        .exec(&txn)
         .await
         .is_err()
     {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
 
-    // Re-fetch the user to get the updated token_version for the new JWT.
-    let updated_user = match user::Entity::find_by_id(user_id).one(&app.db).await {
+    let existing_user = match user::Entity::find_by_id(user_id).one(&txn).await {
         Ok(Some(u)) => u,
         _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
-    match issue_token_pair(&app, &updated_user).await {
-        Ok(pair) => (StatusCode::OK, Json(pair)).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    let mut user_update = user::ActiveModel {
+        id: Set(user_id),
+        password_hash: Set(Some(new_hash)),
+        ..Default::default()
+    };
+    if existing_user.email_verified_at.is_none() {
+        user_update.email_verified_at = Set(Some(now));
     }
+    if user_update.update(&txn).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
+    // Revoke all existing refresh tokens so stolen sessions cannot mint new JWTs.
+    if user_token::Entity::delete_many()
+        .filter(user_token::Column::UserId.eq(user_id))
+        .filter(user_token::Column::TokenType.eq(UserTokenType::RefreshToken))
+        .exec(&txn)
+        .await
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
+    // Invalidate all outstanding access JWTs by bumping the token version.
+    if user::Entity::update_many()
+        .col_expr(
+            user::Column::TokenVersion,
+            Expr::col(user::Column::TokenVersion).add(1),
+        )
+        .filter(user::Column::Id.eq(user_id))
+        .exec(&txn)
+        .await
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
+    // Re-fetch the user inside the transaction to read the bumped token_version.
+    let updated_user = match user::Entity::find_by_id(user_id).one(&txn).await {
+        Ok(Some(u)) => u,
+        _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    let pair = match issue_token_pair_with_conn(&app, &txn, &updated_user).await {
+        Ok(pair) => pair,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    if txn.commit().await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
+    // Close active WebSockets only once the password reset has durably committed.
+    app.websocket_connections.disconnect_user(user_id).await;
+
+    (StatusCode::OK, Json(pair)).into_response()
 }
 
 #[cfg(test)]

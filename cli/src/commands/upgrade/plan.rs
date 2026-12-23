@@ -92,7 +92,6 @@ pub struct ProjectSnapshot {
     pub git: GitStatus,
     pub force: bool,
     pub app_package: Option<String>,
-    pub admin_package: Option<String>,
     pub api_cargo: Option<String>,
 }
 
@@ -114,9 +113,6 @@ pub fn plan_upgrade(snap: &ProjectSnapshot) -> UpgradePlan {
     let mut steps = Vec::new();
     if let Some(pkg) = snap.app_package.as_deref() {
         steps.extend(scan_app(pkg));
-    }
-    if let Some(pkg) = snap.admin_package.as_deref() {
-        steps.extend(scan_admin(pkg));
     }
     if let Some(cargo) = snap.api_cargo.as_deref() {
         if let Some(step) = scan_api(cargo) {
@@ -169,18 +165,6 @@ fn scan_app(pkg_json: &str) -> Vec<UpgradeStep> {
         }
     }
     steps
-}
-
-fn scan_admin(pkg_json: &str) -> Vec<UpgradeStep> {
-    let Ok(pkg) = serde_json::from_str::<Json>(pkg_json) else {
-        return Vec::new();
-    };
-    match dep_major(&pkg, "@angular/core") {
-        Some((current, major)) if major < TARGET_ANGULAR_MAJOR => {
-            vec![angular_step("admin", "admin", &current, major)]
-        }
-        _ => Vec::new(),
-    }
 }
 
 fn scan_api(cargo_toml: &str) -> Option<UpgradeStep> {
@@ -260,7 +244,11 @@ pub fn angular_majors(from_major: u32) -> Vec<u32> {
 
 fn dep_raw(pkg: &Json, name: &str) -> Option<String> {
     for section in ["dependencies", "devDependencies"] {
-        if let Some(v) = pkg.get(section)?.get(name)?.as_str() {
+        if let Some(v) = pkg
+            .get(section)
+            .and_then(|s| s.get(name))
+            .and_then(Json::as_str)
+        {
             return Some(v.to_string());
         }
     }
@@ -443,10 +431,6 @@ mod tests {
         )
     }
 
-    const ADMIN_20: &str = r#"{
-      "dependencies": { "@angular/core": "^20.3.27" }
-    }"#;
-
     const API_GIT: &str = r#"
 [dependencies]
 erno = { git = "https://github.com/tomekpiotrowski/erno" }
@@ -480,20 +464,13 @@ erno = { path = "/home/me/erno/api" }
     fn angular_20_app_lists_two_majors_ionic_and_erno_angular() {
         let mut s = snap();
         s.app_package = Some(app_20());
-        s.admin_package = Some(ADMIN_20.into());
         s.api_cargo = Some(API_GIT.into());
         let plan = plan_upgrade(&s);
         assert!(plan.blocking.is_empty(), "{:?}", plan.blocking);
         let labels: Vec<_> = plan.steps.iter().map(|st| st.label.as_str()).collect();
         assert_eq!(
             labels,
-            [
-                "app Angular",
-                "app Ionic",
-                "app erno-angular",
-                "admin Angular",
-                "api erno"
-            ]
+            ["app Angular", "app Ionic", "app erno-angular", "api erno"]
         );
         match &plan.steps[0].kind {
             StepKind::Angular { from_major, dir } => {
@@ -528,20 +505,11 @@ erno = { path = "/home/me/erno/api" }
     fn already_current_is_empty() {
         let mut s = snap();
         s.app_package = Some(app_current());
-        s.admin_package = Some(r#"{"dependencies":{"@angular/core":"^22.1.3"}}"#.into());
         s.api_cargo = Some(api_git_current());
         let plan = plan_upgrade(&s);
         assert!(plan.blocking.is_empty());
         assert!(plan.steps.is_empty(), "{:?}", plan.steps);
         assert!(plan.is_current());
-    }
-
-    #[test]
-    fn no_admin_omits_admin_row() {
-        let mut s = snap();
-        s.app_package = Some(app_20());
-        let plan = plan_upgrade(&s);
-        assert!(plan.steps.iter().all(|st| !st.label.starts_with("admin")));
     }
 
     #[test]
@@ -664,5 +632,14 @@ erno = { git = "https://github.com/tomekpiotrowski/erno", features = ["test-util
     fn rewrite_leaves_path_deps_alone() {
         let src = r#"erno = { path = "/home/me/erno/api" }"#;
         assert_eq!(rewrite_erno_to_git_tag(src, "v9.9.9"), src);
+    }
+
+    #[test]
+    fn dep_raw_falls_back_to_dev_dependencies() {
+        let pkg: Json = serde_json::json!({
+            "dependencies": { "@angular/core": "^22.0.0" },
+            "devDependencies": { "@angular/cli": "^21.0.0" }
+        });
+        assert_eq!(dep_raw(&pkg, "@angular/cli").as_deref(), Some("^21.0.0"));
     }
 }

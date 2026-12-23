@@ -13,7 +13,6 @@ pub enum Action {
     Restart,
     Open,
     Enter,
-    Slowest,
     Editor,
     Copy,
     Migrate,
@@ -21,7 +20,6 @@ pub enum Action {
     CycleLens,
     Mail,
     Jobs,
-    Wire,
     Quit,
     None,
 }
@@ -40,7 +38,6 @@ pub fn interpret(key: KeyEvent) -> Action {
         KeyCode::Char('r') => Action::Restart,
         KeyCode::Char('o') => Action::Open,
         KeyCode::Enter => Action::Enter,
-        KeyCode::Char('s') => Action::Slowest,
         KeyCode::Char('e') => Action::Editor,
         KeyCode::Char('c') => Action::Copy,
         KeyCode::Char('m') => Action::Migrate,
@@ -48,7 +45,6 @@ pub fn interpret(key: KeyEvent) -> Action {
         KeyCode::Tab => Action::CycleLens,
         KeyCode::Char('E') => Action::Mail,
         KeyCode::Char('J') => Action::Jobs,
-        KeyCode::Char('w') => Action::Wire,
         KeyCode::Char('q') | KeyCode::Esc => Action::Quit,
         _ => Action::None,
     }
@@ -101,12 +97,7 @@ pub fn apply(state: &mut TuiState, action: Action) {
                 state.say(format!("open {url}"));
             }
         }
-        Action::Enter
-        | Action::Slowest
-        | Action::Editor
-        | Action::Copy
-        | Action::Migrate
-        | Action::Revert => {}
+        Action::Enter | Action::Editor | Action::Copy | Action::Migrate | Action::Revert => {}
         Action::CycleLens => {
             state.lens = match state.lens {
                 LensMode::Service => LensMode::Mail,
@@ -116,7 +107,6 @@ pub fn apply(state: &mut TuiState, action: Action) {
         }
         Action::Mail => state.lens = LensMode::Mail,
         Action::Jobs => state.lens = LensMode::Jobs,
-        Action::Wire => state.wide_wire = !state.wide_wire,
         Action::Quit => state.quit = true,
         Action::None => {}
     }

@@ -29,7 +29,7 @@ import {
 import { scrubContext, scrubText, scrubUrl } from './scrub';
 
 const SDK_NAME = 'erno-angular';
-const SDK_VERSION = '0.1.0';
+const SDK_VERSION = '0.3.0';
 /** Debounce between an error arriving and a flush being attempted. */
 const FLUSH_DEBOUNCE_MS = 2_000;
 /** Attempts for one batch before it is abandoned. */
@@ -120,7 +120,7 @@ export class ErnoErrorReporterService implements OnDestroy {
     const onError = (event: ErrorEvent) => this.report(event.error ?? event.message);
     const onRejection = (event: PromiseRejectionEvent) =>
       this.report(event.reason, { unhandledRejection: true });
-    const onHide = () => void this.flush();
+    const onHide = () => void this.flushOnHide();
 
     window.addEventListener('error', onError);
     window.addEventListener('unhandledrejection', onRejection);
@@ -255,7 +255,12 @@ export class ErnoErrorReporterService implements OnDestroy {
     };
 
     if (typeof location !== 'undefined') {
-      context['url'] = scrubUrl(location.href);
+      const pageUrl = scrubUrl(location.href);
+      context['page_url'] = pageUrl;
+      // Preserve an error-specific URL (e.g. a failing HTTP endpoint) when present.
+      if (context['url'] === undefined) {
+        context['url'] = pageUrl;
+      }
     }
     if (typeof navigator !== 'undefined') {
       context['user_agent'] = navigator.userAgent;
@@ -316,31 +321,78 @@ export class ErnoErrorReporterService implements OnDestroy {
     }
   }
 
-  private send(reports: ErnoErrorReport[]): Promise<void> {
+  /** Best-effort delivery on `pagehide` using `fetch(..., { keepalive: true })`. */
+  private async flushOnHide(): Promise<void> {
+    if (!this.active || this.sending) {
+      return;
+    }
+    if (this.network && !this.network.connected) {
+      return;
+    }
+    const reports = await this.buffer.take(this.settings.maxQueueSize);
+    if (!reports.length) {
+      return;
+    }
+    const { envelope, dups, dropped } = this.buildEnvelope(reports);
+    if (typeof fetch === 'function') {
+      try {
+        this.duplicates = Math.max(0, this.duplicates - dups);
+        this.droppedLocally = Math.max(0, this.droppedLocally - dropped);
+        void fetch(this.endpoint, {
+          method: 'POST',
+          keepalive: true,
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${this.options.key ?? ''}`,
+          },
+          body: JSON.stringify(otlpLogsFromEnvelope(envelope)),
+        }).catch(() => undefined);
+        return;
+      } catch {
+        // Fall through if keepalive fetch is unavailable in the runtime.
+      }
+    }
+    await this.buffer.requeue(reports);
+    void this.flush();
+  }
+
+  private buildEnvelope(reports: ErnoErrorReport[]): {
+    envelope: ErnoErrorEnvelope;
+    dups: number;
+    dropped: number;
+  } {
     const events = reports.map((report) => this.withUser(report));
+    const dups = this.duplicates;
+    const dropped = this.droppedLocally;
     // Suppressed duplicates and rate-limited drops are attached here rather
     // than when they happen: at enqueue time the batch they belong to has not
     // been assembled yet, and the counts would ride on some later, unrelated
     // report instead.
-    if (events.length && (this.duplicates > 0 || this.droppedLocally > 0)) {
+    if (events.length && (dups > 0 || dropped > 0)) {
       events[0] = {
         ...events[0],
         context: {
           ...events[0].context,
-          ...(this.duplicates > 0 ? { duplicates: this.duplicates } : {}),
-          ...(this.droppedLocally > 0 ? { dropped_locally: this.droppedLocally } : {}),
+          ...(dups > 0 ? { duplicates: dups } : {}),
+          ...(dropped > 0 ? { dropped_locally: dropped } : {}),
         },
       };
-      this.duplicates = 0;
-      this.droppedLocally = 0;
     }
 
-    const envelope: ErnoErrorEnvelope = {
-      events,
-      release: this.options.release,
-      environment: this.options.environment,
-      sdk: { name: SDK_NAME, version: SDK_VERSION },
+    return {
+      envelope: {
+        events,
+        release: this.options.release,
+        environment: this.options.environment,
+        sdk: { name: SDK_NAME, version: SDK_VERSION },
+      },
+      dups,
+      dropped,
     };
+  }
+
+  private send(reports: ErnoErrorReport[]): Promise<void> {
+    const { envelope, dups, dropped } = this.buildEnvelope(reports);
 
     return new Promise((resolve, reject) => {
       // Raw HttpClient, deliberately not ErnoHttpService: that funnels failures
@@ -350,7 +402,12 @@ export class ErnoErrorReporterService implements OnDestroy {
           headers: { Authorization: `Bearer ${this.options.key ?? ''}` },
         })
         .subscribe({
-          next: () => resolve(),
+          next: () => {
+            // Only subtract the delivered counters once the collector accepts the batch.
+            this.duplicates = Math.max(0, this.duplicates - dups);
+            this.droppedLocally = Math.max(0, this.droppedLocally - dropped);
+            resolve();
+          },
           error: (error: { status?: number }) => {
             const status = error?.status ?? 0;
             // A 4xx other than 429 means the payload itself is unacceptable;

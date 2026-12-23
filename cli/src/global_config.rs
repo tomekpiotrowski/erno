@@ -6,18 +6,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalConfig {
     pub postgres: PostgresConfig,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub github: Option<GithubConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostgresConfig {
     pub admin_url: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GithubConfig {
-    pub token: String,
 }
 
 impl Default for GlobalConfig {
@@ -26,7 +19,6 @@ impl Default for GlobalConfig {
             postgres: PostgresConfig {
                 admin_url: "postgres://erno:erno@localhost:5432/postgres".to_string(),
             },
-            github: None,
         }
     }
 }
@@ -61,12 +53,34 @@ impl GlobalConfig {
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
 
-        let mut content = format!("[postgres]\nadmin_url = {:?}\n", self.postgres.admin_url);
-        if let Some(gh) = &self.github {
-            content.push_str(&format!("\n[github]\ntoken = {:?}\n", gh.token));
+        let content = toml::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(content.as_bytes())?;
+            // Ensure existing files with wider permissions are tightened too.
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            Ok(())
         }
-        std::fs::write(path, content)
+        #[cfg(not(unix))]
+        {
+            std::fs::write(path, content)
+        }
     }
 }

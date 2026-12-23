@@ -15,7 +15,13 @@ use crate::websocket::message::{Broadcast, Message as WsMessage, Request, Respon
 
 pub type ConnectionId = Uuid;
 pub type UserId = Uuid;
-pub type ConnectionSender = mpsc::UnboundedSender<String>;
+pub type ConnectionSender = mpsc::Sender<String>;
+
+/// Bounded per-connection outbound queue capacity. Slow or stalled clients that
+/// fill this buffer are dropped rather than exhausting server memory.
+const OUTBOUND_QUEUE_CAPACITY: usize = 256;
+/// Periodic WebSocket Ping interval to detect dead clients.
+const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// Answers one connection's `application` requests.
 ///
 /// Built per connection by the WebSocket upgrade handler from the
@@ -64,15 +70,18 @@ impl Connections {
     /// `payload` must be a JSON object and must not carry an `entity_type`
     /// key: that key marks a sync change event on the client.
     pub async fn broadcast_to_user(&self, user_id: UserId, payload: Value) {
-        self.send_to_user(user_id, application_broadcast(payload))
-            .await;
+        if let Some(msg) = application_broadcast(payload) {
+            self.send_to_user(user_id, msg).await;
+        }
     }
 
     /// Send an `application` broadcast to all connections of authenticated users.
     ///
     /// Same payload rules as [`Self::broadcast_to_user`].
     pub async fn broadcast_to_all(&self, payload: Value) {
-        self.send_to_all(application_broadcast(payload)).await;
+        if let Some(msg) = application_broadcast(payload) {
+            self.send_to_all(msg).await;
+        }
     }
 
     /// The principal a connection currently holds, or `None` once it has closed.
@@ -88,9 +97,9 @@ impl Connections {
         let connections = self.connections.lock().await;
         for (connection_id, entry) in connections.iter() {
             if entry.principal.user.as_ref().map(|u| u.id) == Some(user_id) {
-                if let Err(e) = entry.sender.send(message.clone()) {
-                    error!(
-                        "Failed to send message to user {} connection {}: {:?}",
+                if let Err(e) = entry.sender.try_send(message.clone()) {
+                    warn!(
+                        "Dropping message to user {} connection {}: {:?}",
                         user_id, connection_id, e
                     );
                 }
@@ -109,11 +118,8 @@ impl Connections {
             if entry.principal.user.is_none() {
                 continue;
             }
-            if let Err(e) = entry.sender.send(message.clone()) {
-                error!(
-                    "Failed to send message to connection {}: {:?}",
-                    connection_id, e
-                );
+            if let Err(e) = entry.sender.try_send(message.clone()) {
+                warn!("Dropping message to connection {}: {:?}", connection_id, e);
             }
         }
     }
@@ -151,6 +157,19 @@ impl Connections {
             .collect()
     }
 
+    /// Forcibly close a single WebSocket connection — e.g. when its bounded
+    /// outbound queue overflows, so the client reconnects and catches up via
+    /// delta sync instead of silently missing live pushes.
+    pub async fn disconnect_connection(&self, connection_id: ConnectionId) {
+        let mut connections = self.connections.lock().await;
+        if connections.remove(&connection_id).is_some() {
+            warn!(
+                "Disconnecting slow/closed WebSocket connection {}",
+                connection_id
+            );
+        }
+    }
+
     /// Forcibly close all of a user's WebSocket connections — e.g. on account
     /// deletion, so a deleted user's live sockets don't linger. Dropping the
     /// per-connection senders ends each connection's outgoing task, which
@@ -172,6 +191,18 @@ impl Connections {
                 "Disconnecting {} WebSocket connection(s) for user {}",
                 count, user_id
             );
+        }
+    }
+
+    /// Close every active WebSocket connection (used during graceful shutdown so
+    /// open sockets do not hold the HTTP server open until SIGKILL).
+    pub async fn disconnect_all(&self) {
+        let mut connections = self.connections.lock().await;
+        let count = connections.len();
+        connections.clear();
+        drop(connections);
+        if count > 0 {
+            info!("Disconnecting {count} WebSocket connection(s) for shutdown");
         }
     }
 
@@ -224,7 +255,7 @@ impl Connections {
             if !entry.principal.has_share(share.id) {
                 entry.principal.shares.push(share.clone());
             }
-            let _ = entry.sender.send(notification.clone());
+            let _ = entry.sender.try_send(notification.clone());
             updated += 1;
         }
         updated
@@ -253,7 +284,7 @@ impl Connections {
             }
             if entry.principal.has_share(share_id) {
                 entry.principal.shares.retain(|s| s.id != share_id);
-                let _ = entry.sender.send(notification.clone());
+                let _ = entry.sender.try_send(notification.clone());
             }
         }
     }
@@ -271,7 +302,7 @@ impl Connections {
             .map_or_else(|| "anonymous".to_string(), |u| u.id.to_string());
 
         let (mut sender, mut receiver) = socket.split();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
 
         let connection_id = self.register_connection(principal, tx).await;
         info!(
@@ -279,19 +310,36 @@ impl Connections {
             connection_id, user_label
         );
 
-        // Handle outgoing messages
-        let outgoing_task = tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                if let Err(e) = sender.send(Message::Text(msg.into())).await {
-                    error!("Failed to send WebSocket message: {:?}", e);
-                    break;
+        // Handle outgoing messages and periodic Ping heartbeats
+        let mut outgoing_task = tokio::spawn(async move {
+            let mut ping_interval = tokio::time::interval(WS_HEARTBEAT_INTERVAL);
+            ping_interval.tick().await;
+            loop {
+                tokio::select! {
+                    msg = rx.recv() => match msg {
+                        Some(text) => {
+                            if let Err(e) = sender.send(Message::Text(text.into())).await {
+                                error!("Failed to send WebSocket message: {:?}", e);
+                                break;
+                            }
+                        }
+                        None => {
+                            let _ = sender.send(Message::Close(None)).await;
+                            break;
+                        }
+                    },
+                    _ = ping_interval.tick() => {
+                        if sender.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
 
         // Handle incoming messages
         let self_clone = self.clone();
-        let incoming_task = tokio::spawn(async move {
+        let mut incoming_task = tokio::spawn(async move {
             // Sliding-window message rate limiter: max 20 messages per second per connection.
             // Exceeding this disconnects the client to prevent message-flood DDoS.
             const MAX_MSGS_PER_WINDOW: usize = 20;
@@ -303,7 +351,7 @@ impl Connections {
                     Ok(Message::Text(text)) => {
                         // Enforce per-connection message rate limit
                         let now = Instant::now();
-                        msg_timestamps.retain(|&t| now - t < RATE_WINDOW);
+                        msg_timestamps.retain(|&t| now.saturating_duration_since(t) < RATE_WINDOW);
                         if msg_timestamps.len() >= MAX_MSGS_PER_WINDOW {
                             warn!(
                                 connection_id = %connection_id,
@@ -324,12 +372,34 @@ impl Connections {
                                     &share_validator,
                                 )
                                 .await;
-                            let response_msg = WsMessage::Response { response, id };
+                            let response_msg = WsMessage::Response {
+                                response,
+                                id: id.clone(),
+                            };
 
-                            if let Ok(serialized) = serde_json::to_string(&response_msg) {
-                                self_clone
-                                    .send_to_connection(connection_id, serialized)
-                                    .await;
+                            match serde_json::to_string(&response_msg) {
+                                Ok(serialized) => {
+                                    self_clone
+                                        .send_to_connection(connection_id, serialized)
+                                        .await;
+                                }
+                                Err(e) => {
+                                    error!(
+                                        connection_id = %connection_id,
+                                        "Failed to serialize WebSocket response: {e}"
+                                    );
+                                    let fallback = WsMessage::Response {
+                                        response: Response::Error {
+                                            error: "Response serialization failed".to_string(),
+                                        },
+                                        id,
+                                    };
+                                    if let Ok(serialized) = serde_json::to_string(&fallback) {
+                                        self_clone
+                                            .send_to_connection(connection_id, serialized)
+                                            .await;
+                                    }
+                                }
                             }
                         }
                     }
@@ -343,10 +413,14 @@ impl Connections {
             }
         });
 
-        // Wait for either task to complete
+        // Wait for either task to complete and abort the other so half-open tasks never leak.
         tokio::select! {
-            _ = outgoing_task => {},
-            _ = incoming_task => {},
+            _ = &mut outgoing_task => {
+                incoming_task.abort();
+            },
+            _ = &mut incoming_task => {
+                outgoing_task.abort();
+            },
         }
 
         self.unregister_connection(connection_id).await;
@@ -359,7 +433,7 @@ impl Connections {
     async fn send_to_connection(&self, connection_id: ConnectionId, message: String) {
         let connections = self.connections.lock().await;
         if let Some(entry) = connections.get(&connection_id) {
-            let _ = entry.sender.send(message);
+            let _ = entry.sender.try_send(message);
         }
     }
 
@@ -421,11 +495,18 @@ impl Connections {
     }
 }
 
-fn application_broadcast(payload: Value) -> String {
-    serde_json::to_string(&WsMessage::Broadcast {
+fn application_broadcast(payload: Value) -> Option<String> {
+    match serde_json::to_string(&WsMessage::Broadcast {
         broadcast: Broadcast::Application(payload),
-    })
-    .expect("application broadcast serializes")
+    }) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            error!(
+                "Failed to serialize application broadcast (payload must be a JSON object): {e}"
+            );
+            None
+        }
+    }
 }
 
 fn share_granted_message(share: &ActiveShare) -> String {
@@ -452,7 +533,7 @@ mod application_tests {
 
     use axum::Router;
     use serde_json::{from_str, json, to_value, Value};
-    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+    use tokio::sync::mpsc::{channel, Receiver};
 
     use super::{ApplicationRequestHandler, ConnectionId, Connections};
     use crate::app::App;
@@ -485,14 +566,14 @@ mod application_tests {
         connections: Connections,
         user: user::Model,
         connection: ConnectionId,
-        receiver: UnboundedReceiver<String>,
+        receiver: Receiver<String>,
     }
 
     async fn connected() -> Connected {
         let test = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
         let user = verified_user(&test.db, "asker@example.com", "password123").await;
         let connections = test.websocket_connections.clone();
-        let (sender, receiver) = unbounded_channel();
+        let (sender, receiver) = channel(64);
         let connection = connections
             .register_connection(Principal::from_user_model(user.clone()), sender)
             .await;
@@ -509,7 +590,7 @@ mod application_tests {
         Request::Application(body)
     }
 
-    fn received(receiver: &mut UnboundedReceiver<String>) -> Vec<Value> {
+    fn received(receiver: &mut Receiver<String>) -> Vec<Value> {
         let mut messages = Vec::new();
         while let Ok(message) = receiver.try_recv() {
             messages.push(from_str(&message).expect("message is JSON"));
@@ -640,7 +721,7 @@ mod application_tests {
     async fn broadcast_to_user_reaches_only_that_users_connections() {
         let mut connected = connected().await;
         let other = verified_user(&connected._test.db, "other@example.com", "password123").await;
-        let (other_sender, mut other_receiver) = unbounded_channel();
+        let (other_sender, mut other_receiver) = channel(64);
         connected
             .connections
             .register_connection(Principal::from_user_model(other), other_sender)
@@ -667,7 +748,7 @@ mod application_tests {
     #[tokio::test]
     async fn broadcast_to_all_skips_anonymous_connections() {
         let mut connected = connected().await;
-        let (anonymous_sender, mut anonymous_receiver) = unbounded_channel();
+        let (anonymous_sender, mut anonymous_receiver) = channel(64);
         connected
             .connections
             .register_connection(Principal::default(), anonymous_sender)

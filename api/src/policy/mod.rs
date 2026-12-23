@@ -109,28 +109,28 @@ where
 
     /// Check if the current user can update the given entity.
     ///
-    /// By default, delegates to `can_read`. Override for different update permissions.
+    /// Fails closed by default (`false`). Override to grant update permission.
     ///
     /// # Arguments
     /// * `entity` - The entity model to check update permission for
     ///
     /// # Returns
     /// `true` if the user can update the entity, `false` otherwise
-    fn can_update(&self, entity: &E::Model) -> bool {
-        self.can_read(entity)
+    fn can_update(&self, _entity: &E::Model) -> bool {
+        false
     }
 
     /// Check if the current user can delete the given entity.
     ///
-    /// By default, delegates to `can_update`. Override for different delete permissions.
+    /// Fails closed by default (`false`). Override to grant delete permission.
     ///
     /// # Arguments
     /// * `entity` - The entity model to check delete permission for
     ///
     /// # Returns
     /// `true` if the user can delete the entity, `false` otherwise
-    fn can_delete(&self, entity: &E::Model) -> bool {
-        self.can_update(entity)
+    fn can_delete(&self, _entity: &E::Model) -> bool {
+        false
     }
 
     /// Check if the current user can view the entity in a specific view.

@@ -104,8 +104,7 @@ pub fn require_single_test_thread(suite: &str) {
          `deadlock detected` — intermittently, in a different test each time.\n\n\
          Run it from the crate directory, where .cargo/config.toml sets\n\
          RUST_TEST_THREADS=1:\n\n\
-         \x20   ./build.sh test\n\
-         \x20   cd monitoring && cargo test\n\n\
+         \x20   ./build.sh test\n\n\
          or pass the flag explicitly:\n\n\
          \x20   cargo test -p {suite} -- --test-threads=1\n\n\
          `cargo test --workspace` from the repo root cannot work: cargo has no\n\

@@ -65,12 +65,22 @@ impl Scheduler {
     }
 }
 
+impl Drop for Scheduler {
+    fn drop(&mut self) {
+        for handle in &self.task_handles {
+            handle.abort();
+        }
+    }
+}
+
 /// Run a single scheduled job in its own loop
 async fn run_scheduled_job(scheduled_job: ScheduledJob, db: DatabaseConnection) {
     debug!("📅 Starting scheduler task for '{}'", scheduled_job.name);
 
-    // Parse the cron expression once
-    let schedule = parse_cron_schedule(&scheduled_job).expect("Failed to parse cron schedule");
+    // Parse the cron expression once; log and stop rather than panicking.
+    let Ok(schedule) = parse_cron_schedule(&scheduled_job) else {
+        return;
+    };
 
     loop {
         match execute_next_scheduled_run(&scheduled_job, &schedule, &db).await {

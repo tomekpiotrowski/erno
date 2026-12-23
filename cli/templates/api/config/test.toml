@@ -27,7 +27,7 @@ failed_retention_seconds = 172800
 batch_size = 1000
 
 [jobs.workers.default]
-jobs = ["send_verification_email", "send_password_reset_email", "send_already_registered_email", "cancel_stripe_subscription", "delete_stripe_customer", "delete_user_files", "delete_record_attachments", "anonymize_collector_events"]
+jobs = ["send_verification_email", "send_password_reset_email", "send_already_registered_email", "cancel_stripe_subscription", "delete_stripe_customer", "delete_record_attachments", "anonymize_collector_events"]
 count = 1
 job_timeout = 300
 max_retries = 4
@@ -39,11 +39,6 @@ enabled = false
 default_window_secs = 60
 default_max_requests = 1000
 backoff_multiplier = 2.0
-
-# Operator admin API — password: admin
-[admin]
-username = "admin"
-password_hash = "$argon2id$v=19$m=19456,t=2,p=1$5B2ECOLqakkxkiD5EjKyDQ$PBe29N0j5lou/OHFWQuxjKEnL7fv4GE9MhniBui9rYc"
 
 # Tests never reach out to a collector. The capture hooks are off too: a panic
 # hook installed by one test leaks into the whole test binary, and capturing

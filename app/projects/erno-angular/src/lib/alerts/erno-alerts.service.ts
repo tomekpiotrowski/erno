@@ -1,6 +1,6 @@
 import { Injectable, OnDestroy } from '@angular/core';
 import { ToastController } from '@ionic/angular';
-import { Subject, Subscription, concatMap, from } from 'rxjs';
+import { EMPTY, Subject, Subscription, catchError, concatMap, from } from 'rxjs';
 
 export type AlertType = 'success' | 'info' | 'warn' | 'error';
 
@@ -24,7 +24,7 @@ export class ErnoAlertsService implements OnDestroy {
 
   constructor(private toastCtrl: ToastController) {
     this.sub = this.queue$
-      .pipe(concatMap(item => from(this.present(item))))
+      .pipe(concatMap(item => from(this.present(item)).pipe(catchError(() => EMPTY))))
       .subscribe();
   }
 

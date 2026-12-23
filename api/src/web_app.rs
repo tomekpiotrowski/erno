@@ -14,7 +14,7 @@ const INDEX: &str = "index.html";
 
 /// Paths that belong to the server itself. A miss under one of them is a
 /// plain 404, never the application's page.
-const SERVER_PREFIXES: [&str; 4] = ["api", "admin/api", "ws", "dev"];
+const SERVER_PREFIXES: [&str; 3] = ["api", "ws", "dev"];
 
 /// The files of the browser application that the server hands out itself.
 ///
@@ -53,7 +53,12 @@ impl WebAssets for DirectoryAssets {
         if !stays_inside {
             return None;
         }
-        fs::read(self.root.join(relative)).ok().map(Cow::Owned)
+        let canonical_root = fs::canonicalize(&self.root).ok()?;
+        let candidate = fs::canonicalize(self.root.join(relative)).ok()?;
+        if !candidate.starts_with(&canonical_root) {
+            return None;
+        }
+        fs::read(candidate).ok().map(Cow::Owned)
     }
 }
 
@@ -68,29 +73,40 @@ impl WebAssets for DirectoryAssets {
 /// `index.html` is sent with `Cache-Control: no-cache` so a new build is
 /// picked up on the next visit; other files carry no caching header.
 pub(crate) async fn serve(assets: Arc<dyn WebAssets>, method: Method, uri: Uri) -> Response {
-    let path = uri.path().trim_start_matches('/');
+    let raw_path = uri.path().trim_start_matches('/');
+    let Ok(path) = percent_decode(raw_path) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let path = path.trim_start_matches('/').to_string();
 
-    if is_server_path(path) {
+    if is_server_path(&path) {
         return StatusCode::NOT_FOUND.into_response();
     }
     if method != Method::GET && method != Method::HEAD {
         return (StatusCode::METHOD_NOT_ALLOWED, [(ALLOW, "GET, HEAD")]).into_response();
     }
-    let Ok(path) = percent_decode(path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
 
-    if !path.is_empty() && path != INDEX {
-        if let Some(contents) = assets.get(&path) {
-            return file_response(&path, contents, false);
+    let lookup = tokio::task::spawn_blocking(move || {
+        if !path.is_empty() && path != INDEX {
+            if let Some(contents) = assets.get(&path) {
+                return Some((path, contents, false));
+            }
+            if names_a_file(&path) {
+                return None;
+            }
         }
-        if names_a_file(&path) {
-            return StatusCode::NOT_FOUND.into_response();
-        }
-    }
+        assets
+            .get(INDEX)
+            .map(|contents| (INDEX.to_string(), contents, true))
+    })
+    .await
+    .ok()
+    .flatten();
 
-    match assets.get(INDEX) {
-        Some(contents) => file_response(INDEX, contents, true),
+    match lookup {
+        Some((resolved_path, contents, revalidate)) => {
+            file_response(&resolved_path, contents, revalidate)
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -282,7 +298,6 @@ mod tests {
         for path in [
             "/api",
             "/api/nothing-here",
-            "/admin/api/nothing-here",
             "/ws/nothing-here",
             "/dev/nothing-here",
         ] {
@@ -387,9 +402,7 @@ mod tests {
         expect(is_server_path(path)) {
             when(path = "api") as the_prefix_itself { to be_true }
             when(path = "api/users") as below_the_prefix { to be_true }
-            when(path = "admin/api/users") as below_a_two_part_prefix { to be_true }
             when(path = "apiary") as a_longer_word { to be_false }
-            when(path = "admin") as half_of_a_two_part_prefix { to be_false }
             when(path = "rooms/api") as the_prefix_deeper_down { to be_false }
             when(path = "") as the_root { to be_false }
         }

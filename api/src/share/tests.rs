@@ -459,6 +459,7 @@ async fn registry_checks_principals_and_share_authority() {
             entity_type: "share_test_notes".to_string(),
             entity_id: note.id,
             permission: share::SharePermission::Read,
+            expires_at: None,
         }],
     };
     assert!(registry.can_principal_read("share_test_notes", &snapshot, &anonymous_with_share));
@@ -741,7 +742,7 @@ async fn create_share_with_recipients_grants_immediately_and_fans_in() {
     let note = create_note(&t.db, &owner, "to grant", 1).await;
 
     // Recipient has a live connection before the grant is issued.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let connection_id = t
         .websocket_connections
         .register_connection(Principal::from_user_model(recipient.clone()), tx)
@@ -845,7 +846,7 @@ async fn revoke_share_fans_out_to_all_holders() {
     let active_share = ActiveShare::from(&share);
 
     // One authenticated connection (grant) and one anonymous (link).
-    let (user_tx, mut user_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (user_tx, mut user_rx) = tokio::sync::mpsc::channel(64);
     t.websocket_connections
         .register_connection(
             Principal {
@@ -855,7 +856,7 @@ async fn revoke_share_fans_out_to_all_holders() {
             user_tx,
         )
         .await;
-    let (anon_tx, mut anon_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (anon_tx, mut anon_rx) = tokio::sync::mpsc::channel(64);
     t.websocket_connections
         .register_connection(
             Principal {
@@ -909,7 +910,7 @@ async fn revoke_single_grant_leaves_link_alive() {
     create_grant_row(&t.db, &share, &recipient).await;
     let active_share = ActiveShare::from(&share);
 
-    let (user_tx, _user_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (user_tx, _user_rx) = tokio::sync::mpsc::channel(64);
     let user_conn = t
         .websocket_connections
         .register_connection(
@@ -920,7 +921,7 @@ async fn revoke_single_grant_leaves_link_alive() {
             user_tx,
         )
         .await;
-    let (anon_tx, _anon_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (anon_tx, _anon_rx) = tokio::sync::mpsc::channel(64);
     let anon_conn = t
         .websocket_connections
         .register_connection(
@@ -1008,12 +1009,12 @@ async fn add_share_to_user_targets_only_that_users_connections() {
     let recipient = create_user(&t.db, "recipient").await;
     let bystander = create_user(&t.db, "bystander").await;
 
-    let (recipient_tx, mut recipient_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (recipient_tx, mut recipient_rx) = tokio::sync::mpsc::channel(64);
     let recipient_conn = t
         .websocket_connections
         .register_connection(Principal::from_user_model(recipient.clone()), recipient_tx)
         .await;
-    let (bystander_tx, mut bystander_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (bystander_tx, mut bystander_rx) = tokio::sync::mpsc::channel(64);
     t.websocket_connections
         .register_connection(Principal::from_user_model(bystander.clone()), bystander_tx)
         .await;
@@ -1023,6 +1024,7 @@ async fn add_share_to_user_targets_only_that_users_connections() {
         entity_type: "share_test_notes".to_string(),
         entity_id: Uuid::new_v4(),
         permission: share::SharePermission::Read,
+        expires_at: None,
     };
     let updated = t
         .websocket_connections

@@ -132,8 +132,7 @@ fn run_e2e(root: &Path, rest: &[String]) -> bool {
                 &format!("API did not become ready on {api_url}"),
             );
         }
-        let _ = api.kill();
-        let _ = api.wait();
+        kill_child_tree(&mut api);
         return false;
     }
     if !child_running(&mut api) {
@@ -151,8 +150,7 @@ fn run_e2e(root: &Path, rest: &[String]) -> bool {
         root.to_path_buf()
     };
     if e2e.join("package.json").is_file() && !ensure_bun_modules(&e2e, "e2e") {
-        let _ = api.kill();
-        let _ = api.wait();
+        kill_child_tree(&mut api);
         return false;
     }
     let pw_bin = e2e.join("node_modules").join(".bin").join("playwright");
@@ -166,8 +164,7 @@ fn run_e2e(root: &Path, rest: &[String]) -> bool {
             "Add @playwright/test to e2e/package.json, then run:\n\
              cd e2e && bun install && bun x playwright install chromium",
         );
-        let _ = api.kill();
-        let _ = api.wait();
+        kill_child_tree(&mut api);
         return false;
     }
     // Browsers are a one-time download; skip if already present.
@@ -183,9 +180,31 @@ fn run_e2e(root: &Path, rest: &[String]) -> bool {
         .env("ERNO_E2E", "1")
         .args(rest);
     let ok = run_prefixed(&mut pw, "e2e");
-    let _ = api.kill();
-    let _ = api.wait();
+    kill_child_tree(&mut api);
     ok
+}
+
+/// Kill `cargo run` together with the compiled API binary it spawned.
+fn kill_child_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = -(child.id() as libc::pid_t);
+        unsafe {
+            libc::kill(pgid, libc::SIGTERM);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        unsafe {
+            libc::kill(pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// `cargo build` for the API crate, before e2e waits on `/liveness`.
@@ -219,6 +238,11 @@ fn e2e_api_run_cmd(
         .env("ERNO_DEV_CORS_ORIGINS", cors)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     cmd
 }
 

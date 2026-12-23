@@ -112,13 +112,22 @@ pub fn port_in_use(port: u16) -> bool {
 
 pub fn should_default_kill(comm: &str, extras: &[ExtraService]) -> bool {
     let name = comm.rsplit('/').next().unwrap_or(comm);
-    FRIENDLY_COMMANDS
-        .iter()
-        .any(|c| name == *c || name.starts_with(c))
+    FRIENDLY_COMMANDS.iter().any(|c| command_matches(name, c))
         || extras.iter().any(|svc| {
             let cmd = svc.command.rsplit('/').next().unwrap_or(&svc.command);
-            name == cmd || name.starts_with(cmd)
+            command_matches(name, cmd)
         })
+}
+
+/// Exact command match, or a versioned/subcommand suffix (`python3.12`, `cargo-watch`),
+/// without matching unrelated words that merely share a short prefix (`ng` vs `nginx`).
+fn command_matches(name: &str, expected: &str) -> bool {
+    if name == expected {
+        return true;
+    }
+    name.strip_prefix(expected).is_some_and(|rest| {
+        rest.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '-' || c == '_')
+    })
 }
 
 fn pid_listening_on(port: u16) -> Option<u32> {
@@ -245,6 +254,7 @@ mod tests {
         assert!(should_default_kill("/usr/bin/python", none));
         assert!(!should_default_kill("firefox", none));
         assert!(!should_default_kill("postgres", none));
+        assert!(!should_default_kill("nginx", none));
     }
 
     #[test]

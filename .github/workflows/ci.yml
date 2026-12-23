@@ -102,8 +102,8 @@ jobs:
         run: bun run test
         working-directory: app
 
-  admin:
-    name: Admin
+  docs-site:
+    name: Docs site
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -115,7 +115,7 @@ jobs:
           bun-version: '1.4.0'
       - name: Install
         run: bun install --frozen-lockfile
-        working-directory: admin
+        working-directory: docs
       - name: Build
         run: bun run build
-        working-directory: admin
+        working-directory: docs

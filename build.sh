@@ -8,7 +8,7 @@
 #   ./build.sh help           list every target
 #
 # api/, cli/ and error-reporting-types/ are members of one cargo workspace (see
-# the root Cargo.toml); app/, admin/ and docs/ are Bun projects. This
+# the root Cargo.toml); app/ and docs/ are Bun projects. This
 # script is the one entry point across all of them.
 
 set -euo pipefail
@@ -44,12 +44,6 @@ build_app() {
     # Explicit project name: angular.json has no application project or
     # defaultProject, so a bare `ng build` has nothing to select.
     (cd app && bun run build erno-angular)
-}
-
-build_admin() {
-    ensure_node_modules admin
-    step "Building admin (operator console)"
-    (cd admin && bun run build)
 }
 
 build_docs() {
@@ -93,7 +87,7 @@ run_fmt() {
 run_clean() {
     step "Cleaning build outputs"
     cargo clean
-    rm -rf app/dist docs/dist admin/dist
+    rm -rf app/dist docs/dist
 }
 
 usage() {
@@ -104,7 +98,6 @@ Build targets (all run when no target is given):
   api         Build the erno crate            (cargo build -p erno --all-features)
   cli         Build the erno binary           (cargo build -p erno-cli)
   app         Build the erno-angular library  (cd app  && bun run build erno-angular)
-  admin       Build the operator console      (cd admin && bun run build)
   docs        Build the Astro docs site       (cd docs && bun run build)
 
 Other targets:
@@ -122,7 +115,6 @@ if [ $# -eq 0 ]; then
     build_api
     build_cli
     build_app
-    build_admin
     build_docs
     step "Done"
     exit 0
@@ -133,9 +125,8 @@ for target in "$@"; do
         api) build_api ;;
         cli) build_cli ;;
         app) build_app ;;
-        admin) build_admin ;;
         docs) build_docs ;;
-        all) build_api; build_cli; build_app; build_admin; build_docs ;;
+        all) build_api; build_cli; build_app; build_docs ;;
         test) run_test ;;
         check) run_check ;;
         fmt) run_fmt ;;

@@ -21,6 +21,14 @@ pub struct ActiveShare {
     pub entity_type: String,
     pub entity_id: Uuid,
     pub permission: SharePermission,
+    pub expires_at: Option<chrono::NaiveDateTime>,
+}
+
+impl ActiveShare {
+    #[must_use]
+    pub fn is_expired(&self, now: chrono::NaiveDateTime) -> bool {
+        self.expires_at.is_some_and(|exp| exp <= now)
+    }
 }
 
 impl From<&share::Model> for ActiveShare {
@@ -30,6 +38,7 @@ impl From<&share::Model> for ActiveShare {
             entity_type: model.entity_type.clone(),
             entity_id: model.entity_id,
             permission: model.permission,
+            expires_at: model.expires_at,
         }
     }
 }
@@ -60,16 +69,20 @@ impl Principal {
     /// the shared entity itself and for implied children (e.g. a comment policy
     /// checks `comment.post_id` against `shared_ids("posts")`).
     pub fn shared_ids(&self, entity_type: &str) -> Vec<Uuid> {
+        let now = Utc::now().naive_utc();
         self.shares
             .iter()
-            .filter(|s| s.entity_type == entity_type)
+            .filter(|s| s.entity_type == entity_type && !s.is_expired(now))
             .map(|s| s.entity_id)
             .collect()
     }
 
     /// Whether this principal holds an active share for the given share ID.
     pub fn has_share(&self, share_id: Uuid) -> bool {
-        self.shares.iter().any(|s| s.id == share_id)
+        let now = Utc::now().naive_utc();
+        self.shares
+            .iter()
+            .any(|s| s.id == share_id && !s.is_expired(now))
     }
 }
 

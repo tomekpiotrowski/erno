@@ -102,7 +102,7 @@ pub async fn list_jobs<ExtraConfig: Clone + Send + Sync + 'static>(
         .map(|j| DevJobDto {
             id: j.id,
             job_type: j.r#type,
-            arguments: j.arguments,
+            arguments: redact_sensitive_args(j.arguments),
             status: job_status_label(j.status),
             retry_count: j.retry_count,
             next_execution_at: j.next_execution_at,
@@ -113,6 +113,20 @@ pub async fn list_jobs<ExtraConfig: Clone + Send + Sync + 'static>(
         .collect();
 
     Json(body).into_response()
+}
+
+fn redact_sensitive_args(mut value: serde_json::Value) -> serde_json::Value {
+    if let Some(obj) = value.as_object_mut() {
+        for key in ["raw_token", "token", "password", "secret"] {
+            if obj.contains_key(key) {
+                obj.insert(
+                    key.to_string(),
+                    serde_json::Value::String("[REDACTED]".into()),
+                );
+            }
+        }
+    }
+    value
 }
 
 pub async fn retry_job<ExtraConfig: Clone + Send + Sync + 'static>(
@@ -126,6 +140,7 @@ pub async fn retry_job<ExtraConfig: Clone + Send + Sync + 'static>(
             let active = job::ActiveModel {
                 id: Set(id),
                 status: Set(JobStatus::Pending),
+                retry_count: Set(0),
                 next_execution_at: Set(None),
                 ..Default::default()
             };

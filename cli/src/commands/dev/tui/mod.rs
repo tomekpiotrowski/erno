@@ -37,6 +37,7 @@ pub const MIN_ROWS: usize = 24;
 #[derive(Clone, Debug)]
 pub struct TuiGate {
     pub unix: bool,
+    pub stdout_tty: bool,
     pub stderr_tty: bool,
     pub color: bool,
     pub quiet: bool,
@@ -54,6 +55,7 @@ impl TuiGate {
             .unwrap_or((0, 0));
         Self {
             unix: cfg!(unix),
+            stdout_tty: io::stdout().is_terminal(),
             stderr_tty: io::stderr().is_terminal(),
             color: ui::color(),
             quiet: ui::quiet(),
@@ -67,6 +69,7 @@ impl TuiGate {
 
     pub fn should_start(&self) -> bool {
         self.unix
+            && self.stdout_tty
             && self.stderr_tty
             && self.color
             && !self.quiet
@@ -283,9 +286,6 @@ async fn handle_action(
             }
         }
         Action::Open => {
-            // A trace has nowhere to open any more: the console belongs to the
-            // collector, which is its own deployment and not something a
-            // product `erno dev` knows the address of.
             if state.lens == LensMode::Mail {
                 if let (Some(m), Some(api)) = (state.emails.first(), &opts.api) {
                     let url = format!("{}/dev/emails/{}/preview", api.trim_end_matches('/'), m.id);
@@ -311,12 +311,24 @@ async fn handle_action(
         }
         Action::Editor => {
             if let Some((file, line)) = editor_target(state) {
-                match editor::open(&file, line) {
+                let res = if editor::is_gui(&editor::configured_editor()) {
+                    editor::open(&file, line)
+                } else {
+                    // Terminal editors (vi, nvim, nano, ...) need the terminal back.
+                    restore_terminal();
+                    let r = editor::open_blocking(&file, line);
+                    let _ = enable_raw_mode();
+                    let _ = execute!(io::stdout(), EnterAlternateScreen, Hide);
+                    ui::set_tui_live(true);
+                    state.force_redraw = true;
+                    r
+                };
+                match res {
                     Ok(()) => state.say(format!("{file}:{line} → editor")),
                     Err(e) => state.say(e),
                 }
             } else {
-                state.say("no file:line on this trace");
+                state.say("no panic file:line in visible log");
             }
         }
         Action::Copy => {
@@ -425,6 +437,7 @@ mod tests {
     fn gate() -> TuiGate {
         TuiGate {
             unix: true,
+            stdout_tty: true,
             stderr_tty: true,
             color: true,
             quiet: false,
@@ -457,6 +470,10 @@ mod tests {
             },
             TuiGate {
                 verbose: true,
+                ..gate()
+            },
+            TuiGate {
+                stdout_tty: false,
                 ..gate()
             },
             TuiGate {

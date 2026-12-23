@@ -2,7 +2,6 @@
 
 pub mod prelude;
 
-pub mod admin_event;
 pub mod email_message;
 pub mod job;
 pub mod job_execution;
@@ -13,4 +12,3 @@ pub mod sync_push_queue;
 pub mod user;
 pub mod user_token;
 pub mod user_token_type;
-pub mod websocket_message;

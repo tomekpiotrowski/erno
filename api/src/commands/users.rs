@@ -4,15 +4,14 @@ use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, Set,
 };
-use serde_json::json;
 use thiserror::Error;
 use validator::ValidateEmail;
 
 use crate::{
-    admin_events::{emit_ok, USER_REGISTERED, USER_VERIFIED},
     cli::UsersAction,
     config::Config,
     database::{models::user, setup_database_connection},
+    metrics::business,
     password::hash_password,
     token::generate_secure_token,
 };
@@ -56,9 +55,9 @@ pub async fn create_user(
     email: &str,
     password: Option<String>,
 ) -> Result<CreatedUser, CreateUserError> {
-    let email = email.trim();
+    let email = email.trim().to_lowercase();
     if !email.validate_email() {
-        return Err(CreateUserError::InvalidEmail(email.to_string()));
+        return Err(CreateUserError::InvalidEmail(email));
     }
 
     let generated_password = match &password {
@@ -75,26 +74,23 @@ pub async fn create_user(
 
     // Checked before the insert: a unique violation would abort the transaction.
     let existing = user::Entity::find()
-        .filter(user::Column::Email.eq(email))
+        .filter(user::Column::Email.eq(&email))
         .one(db)
         .await?;
     if existing.is_some() {
-        return Err(CreateUserError::AlreadyExists(email.to_string()));
+        return Err(CreateUserError::AlreadyExists(email));
     }
 
     let user = user::ActiveModel {
-        email: Set(email.to_string()),
+        email: Set(email),
         password_hash: Set(Some(password_hash)),
         email_verified_at: Set(Some(Utc::now().naive_utc())),
         ..Default::default()
     }
     .insert(db)
     .await?;
-    // Like the register endpoint: the account stands even if recording the
-    // event fails; that failure is logged.
-    let by_operator = json!({ "by": "operator" });
-    emit_ok(db, USER_REGISTERED, Some(user.id), by_operator.clone()).await;
-    emit_ok(db, USER_VERIFIED, Some(user.id), by_operator).await;
+    business::record_user_registered();
+    business::record_user_verified();
 
     Ok(CreatedUser {
         user,
@@ -127,13 +123,11 @@ where
 #[cfg(test)]
 mod tests {
     use axum::Router;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     use serde_json::json;
 
     use super::{create_user, CreateUserError};
     use crate::app::App;
     use crate::database::migrations::Migrator;
-    use crate::database::models::admin_event;
     use crate::tests::{no_fixtures, setup_test, test_boot, verified_user, TestUtils};
 
     fn empty_router(_app: App) -> Router {
@@ -193,32 +187,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(created.user.email, "member@example.com");
-    }
-
-    #[tokio::test]
-    async fn records_the_account_as_registered_and_verified_by_the_operator() {
-        let test = test().await;
-
-        let created = create_user(&test.db, "member@example.com", None)
-            .await
-            .unwrap();
-
-        let mut events: Vec<(String, serde_json::Value)> = admin_event::Entity::find()
-            .filter(admin_event::Column::UserId.eq(created.user.id))
-            .all(&test.db)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|event| (event.name, event.payload))
-            .collect();
-        events.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(
-            events,
-            vec![
-                ("user.registered".to_string(), json!({ "by": "operator" })),
-                ("user.verified".to_string(), json!({ "by": "operator" })),
-            ]
-        );
     }
 
     #[tokio::test]

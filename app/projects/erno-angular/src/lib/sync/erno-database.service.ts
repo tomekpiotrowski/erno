@@ -6,25 +6,14 @@ export interface SyncMeta {
   lastSyncSeq: number;
 }
 
-export interface PendingMutation {
-  id?: number;
-  entity: string;
-  entityId: string;
-  payload: unknown;
-  operation: 'upsert' | 'delete';
-  createdAt: number;
-}
-
 @Injectable()
 export class ErnoDatabaseService extends Dexie {
   syncMeta!: Table<SyncMeta, string>;
-  pendingMutations!: Table<PendingMutation, number>;
 
   constructor() {
     super('erno');
     this.version(1).stores({
       syncMeta: 'entity',
-      pendingMutations: '++id, entity, entityId, createdAt',
     });
   }
 
@@ -37,9 +26,9 @@ export class ErnoDatabaseService extends Dexie {
   }
 
   /**
-   * Wipe all locally cached sync state — sync cursors and queued offline
-   * mutations. Used on account deletion so nothing leaks to the next user on a
-   * shared device. Apps with their own IndexedDB stores should clear those too.
+   * Wipe all locally cached sync state (sync cursors). Used on logout and
+   * account deletion so nothing leaks to the next user on a shared device.
+   * Apps with their own IndexedDB stores should clear those too.
    */
   async clear(): Promise<void> {
     await Promise.all(this.tables.map((table) => table.clear()));

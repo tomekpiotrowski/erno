@@ -1,4 +1,4 @@
-use sea_orm::{ActiveValue::Set, DatabaseConnection, DbErr, EntityTrait};
+use sea_orm::{ActiveValue::Set, ConnectionTrait, DbErr, EntityTrait};
 use uuid::Uuid;
 
 use crate::database::models::user;
@@ -10,8 +10,8 @@ use crate::database::models::user;
 /// Stripe, gift and trial tables. Every place that grants, changes or ends a
 /// subscription calls this to keep the columns in step. `None` for all three
 /// clears them.
-pub async fn update_user_subscription_cache(
-    db: &DatabaseConnection,
+pub async fn update_user_subscription_cache<C: ConnectionTrait>(
+    db: &C,
     user_id: Uuid,
     subscription_id: Option<Uuid>,
     subscription_type: Option<String>,

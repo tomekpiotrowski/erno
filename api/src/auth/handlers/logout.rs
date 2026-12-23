@@ -33,6 +33,13 @@ where
             .filter(user_token::Column::TokenHash.eq(token_hash))
             .exec(&app.db)
             .await;
+    } else {
+        // Without a specific refresh token, revoke all refresh tokens for this user.
+        let _ = user_token::Entity::delete_many()
+            .filter(user_token::Column::UserId.eq(current_user.id))
+            .filter(user_token::Column::TokenType.eq(UserTokenType::RefreshToken))
+            .exec(&app.db)
+            .await;
     }
 
     let result = user::Entity::update_many()
@@ -45,7 +52,12 @@ where
         .await;
 
     match result {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            app.websocket_connections
+                .disconnect_user(current_user.id)
+                .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

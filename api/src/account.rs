@@ -17,7 +17,10 @@ use crate::billing::{
     jobs::{cancel_stripe_subscription_job, delete_stripe_customer_job},
     models::{stripe_subscription, subscription_status::SubscriptionStatus},
 };
-use crate::{database::models::user, job_queue::JobQueue, storage::delete_user_files_job};
+use crate::{
+    database::models::user, job_queue::JobQueue, metrics::business,
+    storage::delete_record_attachments_job,
+};
 
 /// Hook for deleting app-owned, per-user data during account deletion.
 ///
@@ -51,8 +54,8 @@ pub trait UserDataDeleter: Send + Sync + 'static {
 /// Deleting the `users` row cascades to `user_tokens` and the stripe/trial/gift
 /// subscription tables. Files (`file_attachments` with `record_type = "user"`)
 /// have no user foreign key, so they are removed asynchronously by
-/// [`DeleteUserFilesJob`](crate::storage::delete_user_files_job::DeleteUserFilesJob)
-/// keyed on `user_id`.
+/// [`DeleteRecordAttachmentsJob`](crate::storage::delete_record_attachments_job::DeleteRecordAttachmentsJob)
+/// keyed on `record_type = "user"` and `record_id = user_id`.
 pub async fn purge_user_account(
     txn: &DatabaseTransaction,
     job_queue: &JobQueue,
@@ -74,13 +77,7 @@ pub async fn purge_user_account(
         deleter.delete_user_data(txn, job_queue, user_id).await?;
     }
 
-    crate::admin_events::emit(
-        txn,
-        crate::admin_events::USER_DELETED,
-        Some(user_id),
-        crate::admin_events::empty_payload(),
-    )
-    .await?;
+    business::record_user_deleted();
 
     // Framework-owned data: cascades to user_tokens + subscription tables.
     user::Entity::delete_by_id(user_id).exec(txn).await?;
@@ -92,8 +89,8 @@ pub async fn purge_user_account(
     job_queue
         .enqueue_by_name(
             txn,
-            delete_user_files_job::JOB_NAME,
-            serde_json::json!({ "user_id": user_id }),
+            delete_record_attachments_job::JOB_NAME,
+            serde_json::json!({ "record_type": "user", "record_id": user_id }),
         )
         .await?;
     // The user's error reports live in the monitoring deployment, across a
@@ -296,12 +293,14 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+        let file_jobs = queue
+            .enqueued_jobs_of_type(delete_record_attachments_job::JOB_NAME)
+            .unwrap();
+        assert_eq!(file_jobs.len(), 1);
+        assert_eq!(file_jobs[0].arguments["record_type"], "user");
         assert_eq!(
-            queue
-                .enqueued_jobs_of_type(delete_user_files_job::JOB_NAME)
-                .unwrap()
-                .len(),
-            1
+            file_jobs[0].arguments["record_id"].as_str(),
+            Some(u.id.to_string().as_str())
         );
         // The user's error reports live in a different deployment, so erasure
         // there is a queued cross-service call rather than part of this

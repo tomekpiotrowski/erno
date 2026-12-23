@@ -1,7 +1,3 @@
-use axum::{
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
 use futures_util::future::BoxFuture;
 use sea_orm::DatabaseConnection;
 use serde_json::Value;
@@ -10,7 +6,6 @@ use std::sync::Arc;
 use crate::{
     account::UserDataDeleter,
     config::Config,
-    database::DatabaseSetupStatus,
     environment::Environment,
     error_reporting::reporter::ErrorReporter,
     job_queue::JobQueue,
@@ -21,7 +16,6 @@ use crate::{
     rate_limiting::RateLimitState,
     share::principal::Principal,
     storage::FileStorage,
-    sync::queue::SyncQueue,
     sync::registry::SyncRegistry,
     web_app::WebAssets,
     websocket::connections::Connections,
@@ -50,7 +44,6 @@ pub struct App<ExtraConfig = ()> {
     pub db: DatabaseConnection,
     pub mailer: Mailer,
     pub job_queue: JobQueue,
-    pub sync_queue: SyncQueue,
     pub sync_registry: Arc<SyncRegistry>,
     pub rate_limit_state: RateLimitState,
     pub websocket_connections: Connections,
@@ -85,19 +78,5 @@ impl<ExtraConfig> App<ExtraConfig> {
         self.job_queue
             .add::<J, ExtraConfig>(&self.db, arguments)
             .await
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ReadinessError {
-    #[error("Database connection error")]
-    DatabaseError(#[from] sea_orm::DbErr),
-    #[error("Database setup error: {0}")]
-    DatabaseSetupError(DatabaseSetupStatus),
-}
-
-impl IntoResponse for ReadinessError {
-    fn into_response(self) -> Response {
-        (StatusCode::SERVICE_UNAVAILABLE, self.to_string()).into_response()
     }
 }

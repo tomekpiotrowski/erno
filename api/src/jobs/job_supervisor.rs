@@ -1,9 +1,14 @@
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter,
-    QueryOrder as _, QuerySelect as _,
+    QueryOrder as _, QuerySelect as _, TransactionTrait,
 };
-use std::{collections::HashSet, time::Duration};
-use tokio::{spawn, time::sleep};
+use sqlx::postgres::PgListener;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+use tokio::{spawn, sync::broadcast, task::JoinHandle, time::sleep};
 use tracing::{debug, error, info, warn};
 
 use crate::{
@@ -15,6 +20,7 @@ use crate::{
         job_execution,
         job_result::JobResult as JobResultEnum,
         job_status::JobStatus,
+        user_token,
     },
     jobs::{
         advisory_lock::{self, lock_keys},
@@ -23,7 +29,10 @@ use crate::{
     },
 };
 
-use super::{job_registry::JobRegistry, scheduled_job::ScheduledJob};
+use super::{
+    job_registry::{JobRegistry, JobRetryOverrides},
+    scheduled_job::ScheduledJob,
+};
 
 /// Verify that all job types have at least one worker pool configured to handle them.
 ///
@@ -94,27 +103,97 @@ pub async fn job_supervisor<ExtraConfig>(
     let mut workers = jobs_config.workers.clone();
     let fallback = verify_job_types_have_workers(&workers, &job_registry);
     adopt_into_default_pool(&mut workers, fallback);
+
+    // One shared PostgreSQL LISTEN connection feeds wakeups to all workers
+    // instead of opening a dedicated database connection per worker instance.
+    let (wakeup_tx, _) = broadcast::channel::<()>(64);
+    let mut handles: Vec<JoinHandle<()>> = Vec::new();
+    handles.push(spawn_job_notify_listener(
+        app.db.clone(),
+        wakeup_tx.clone(),
+        shutdown.clone(),
+    ));
+
     // Start all worker pools
-    start_worker_pools(&workers, &app, &job_registry, &shutdown);
+    handles.extend(start_worker_pools(
+        &workers,
+        &app,
+        &job_registry,
+        &wakeup_tx,
+        &shutdown,
+    ));
 
-    // Start the scheduler
-    start_scheduler(&app.db, job_schedule);
-
-    // Start the stuck job recovery task
-    start_recovery_task(&jobs_config.workers, jobs_config.defaults, &app.db);
-
-    // Start the job cleanup task
-    start_cleanup_task(
+    // Start the scheduler, recovery, and cleanup singletons (all shutdown-aware)
+    handles.push(start_scheduler(&app.db, job_schedule, shutdown.clone()));
+    handles.push(start_recovery_task(
+        &workers,
+        jobs_config.defaults,
+        job_registry.all_retry_overrides(),
+        &app.db,
+        shutdown.clone(),
+    ));
+    handles.push(start_cleanup_task(
         &jobs_config.cleanup,
         app.config.email_log_retention_days,
         &app.db,
-    );
+        shutdown.clone(),
+    ));
 
-    // Keep the supervisor running until shutdown, then give the workers a
-    // moment to finish whatever they had already claimed.
+    // Wait for shutdown, then join every worker and singleton task cleanly.
     shutdown.recv().await;
-    info!("🧹 Job supervisor stopping; letting in-flight jobs finish");
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(wakeup_tx);
+    info!("🧹 Job supervisor stopping; waiting for in-flight jobs to finish");
+    for handle in handles {
+        let _ = handle.await;
+    }
+}
+
+fn spawn_job_notify_listener(
+    db: DatabaseConnection,
+    wakeup_tx: broadcast::Sender<()>,
+    mut shutdown: crate::shutdown::Shutdown,
+) -> JoinHandle<()> {
+    spawn(async move {
+        loop {
+            if shutdown.is_shutting_down() {
+                return;
+            }
+            let pool = db.get_postgres_connection_pool();
+            let mut listener = match PgListener::connect_with(pool).await {
+                Ok(l) => l,
+                Err(e) => {
+                    warn!("Job notify listener failed to connect: {e}; retrying in 5s");
+                    tokio::select! {
+                        () = sleep(Duration::from_secs(5)) => continue,
+                        () = shutdown.recv() => return,
+                    }
+                }
+            };
+            if let Err(e) = listener.listen("job_new").await {
+                warn!("Job notify listener failed to LISTEN: {e}; retrying in 5s");
+                tokio::select! {
+                    () = sleep(Duration::from_secs(5)) => continue,
+                    () = shutdown.recv() => return,
+                }
+            }
+            // Wake workers once on (re)connect in case notifications arrived while disconnected.
+            let _ = wakeup_tx.send(());
+            loop {
+                tokio::select! {
+                    () = shutdown.recv() => return,
+                    res = listener.recv() => match res {
+                        Ok(_) => {
+                            let _ = wakeup_tx.send(());
+                        }
+                        Err(e) => {
+                            warn!("Job notify listener disconnected: {e}; reconnecting");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Start all worker pools based on configuration
@@ -160,11 +239,14 @@ fn start_worker_pools<ExtraConfig>(
     config: &WorkersConfig,
     app: &App<ExtraConfig>,
     job_registry: &JobRegistry<ExtraConfig>,
+    wakeup_tx: &broadcast::Sender<()>,
     shutdown: &crate::shutdown::Shutdown,
-) where
+) -> Vec<JoinHandle<()>>
+where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
     info!("🚀 Starting job workers");
+    let mut handles = Vec::new();
 
     for (worker_name, worker_config) in &config.workers {
         info!(
@@ -172,8 +254,17 @@ fn start_worker_pools<ExtraConfig>(
             worker_name, worker_config.count, worker_config.jobs
         );
 
-        start_worker_pool(worker_name, worker_config, app, job_registry, shutdown);
+        handles.extend(start_worker_pool(
+            worker_name,
+            worker_config,
+            app,
+            job_registry,
+            wakeup_tx,
+            shutdown,
+        ));
     }
+
+    handles
 }
 
 /// Start a single worker pool with multiple worker instances
@@ -182,28 +273,34 @@ fn start_worker_pool<ExtraConfig>(
     worker_config: &WorkerQueueConfig,
     app: &App<ExtraConfig>,
     job_registry: &JobRegistry<ExtraConfig>,
+    wakeup_tx: &broadcast::Sender<()>,
     shutdown: &crate::shutdown::Shutdown,
-) where
+) -> Vec<JoinHandle<()>>
+where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
+    let mut handles = Vec::new();
     for worker_id in 0..worker_config.count {
         let worker_instance_name = format!("{worker_name}-{worker_id}");
         let worker_config_clone = worker_config.clone();
         let app_clone = app.clone();
         let job_registry_clone = job_registry.clone();
+        let wakeup_tx_clone = wakeup_tx.clone();
         let worker_shutdown = shutdown.clone();
 
-        spawn(async move {
+        handles.push(spawn(async move {
             run_worker_with_restart(
                 &worker_instance_name,
                 &worker_config_clone,
                 app_clone,
                 job_registry_clone,
+                wakeup_tx_clone,
                 worker_shutdown,
             )
             .await;
-        });
+        }));
     }
+    handles
 }
 
 /// Run a worker with automatic restart on crash
@@ -212,55 +309,67 @@ async fn run_worker_with_restart<ExtraConfig>(
     worker_config: &WorkerQueueConfig,
     app: App<ExtraConfig>,
     job_registry: JobRegistry<ExtraConfig>,
-    shutdown: crate::shutdown::Shutdown,
+    wakeup_tx: broadcast::Sender<()>,
+    mut shutdown: crate::shutdown::Shutdown,
 ) where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
     let mut restart_count = 0;
     loop {
+        if shutdown.is_shutting_down() {
+            return;
+        }
         debug!(
             "Starting worker '{}' for job types: {:?} (restart #{})",
             worker_instance_name, worker_config.jobs, restart_count
         );
 
-        // A worker that returned because of shutdown must not be restarted.
-        if shutdown.is_shutting_down() {
-            return;
-        }
-
         let worker_app = app.clone();
-        if let Err(e) = worker(
+        match worker(
             worker_instance_name,
             worker_config,
             worker_app,
             &job_registry,
+            wakeup_tx.subscribe(),
             &shutdown,
         )
         .await
         {
-            error!(
-                "💥 Worker '{}' crashed (restart #{}) - error: {}",
-                worker_instance_name, restart_count, e
-            );
+            Ok(()) if shutdown.is_shutting_down() => return,
+            Ok(()) => {}
+            Err(e) => {
+                error!(
+                    "💥 Worker '{}' crashed (restart #{}) - error: {}",
+                    worker_instance_name, restart_count, e
+                );
+            }
         }
 
         restart_count += 1;
 
-        sleep(Duration::from_secs(10)).await;
+        tokio::select! {
+            () = sleep(Duration::from_secs(10)) => {}
+            () = shutdown.recv() => return,
+        }
     }
 }
 
 /// Start the job scheduler
-fn start_scheduler(db: &DatabaseConnection, job_schedule: Vec<ScheduledJob>) {
+fn start_scheduler(
+    db: &DatabaseConnection,
+    job_schedule: Vec<ScheduledJob>,
+    shutdown: crate::shutdown::Shutdown,
+) -> JoinHandle<()> {
     let scheduler_db = db.clone();
     let job_schedule_for_spawn = job_schedule.clone();
 
     spawn(async move {
         let job_schedule_inner = job_schedule_for_spawn;
-        advisory_lock::run_with_advisory_lock(
+        advisory_lock::run_singleton_until_shutdown(
             scheduler_db,
             lock_keys::SCHEDULER,
             "scheduler",
+            shutdown,
             move |db| {
                 let job_schedule_clone = job_schedule_inner.clone();
                 async move {
@@ -271,42 +380,47 @@ fn start_scheduler(db: &DatabaseConnection, job_schedule: Vec<ScheduledJob>) {
             },
         )
         .await;
-    });
+    })
 }
 
 /// Start the stuck job recovery task
 fn start_recovery_task(
     config: &WorkersConfig,
     defaults: JobRetryDefaults,
+    job_overrides: HashMap<String, JobRetryOverrides>,
     db: &DatabaseConnection,
-) {
+    shutdown: crate::shutdown::Shutdown,
+) -> JoinHandle<()> {
     let recovery_config = config.clone();
     let recovery_db = db.clone();
     spawn(async move {
-        advisory_lock::run_with_advisory_lock(
+        advisory_lock::run_singleton_until_shutdown(
             recovery_db,
             lock_keys::RECOVERY,
             "stuck job recovery",
+            shutdown,
             move |db| {
                 info!("🏥 Starting stuck job recovery");
                 let config = recovery_config.clone();
+                let overrides = job_overrides.clone();
                 async move {
-                    run_recovery_loop(&config, defaults, &db).await;
+                    run_recovery_loop(&config, defaults, &overrides, &db).await;
                 }
             },
         )
         .await;
-    });
+    })
 }
 
 /// Keep the supervisor running indefinitely
 async fn run_recovery_loop(
     config: &WorkersConfig,
     defaults: JobRetryDefaults,
+    job_overrides: &HashMap<String, JobRetryOverrides>,
     db: &DatabaseConnection,
 ) {
     loop {
-        match recover_stuck_jobs(config, defaults, db).await {
+        match recover_stuck_jobs(config, defaults, job_overrides, db).await {
             Ok(recovered_count) => {
                 if recovered_count > 0 {
                     info!("🏥 Recovered {} stuck jobs", recovered_count);
@@ -323,17 +437,19 @@ async fn run_recovery_loop(
     }
 }
 
-/// Finds and recovers jobs that have been running longer than 2x their timeout
+/// Finds and recovers jobs that have been running longer than 2x their resolved timeout
 async fn recover_stuck_jobs(
     config: &WorkersConfig,
     defaults: JobRetryDefaults,
+    job_overrides: &HashMap<String, JobRetryOverrides>,
     db: &DatabaseConnection,
 ) -> Result<usize, DbErr> {
     let mut total_recovered = 0;
 
     for (pool_name, worker_config) in &config.workers {
         let recovered_count =
-            recover_stuck_jobs_for_pool(pool_name, worker_config, defaults, db).await?;
+            recover_stuck_jobs_for_pool(pool_name, worker_config, defaults, job_overrides, db)
+                .await?;
         total_recovered += recovered_count;
     }
 
@@ -344,27 +460,46 @@ async fn recover_stuck_jobs_for_pool(
     pool_name: &str,
     worker_config: &WorkerQueueConfig,
     defaults: JobRetryDefaults,
+    job_overrides: &HashMap<String, JobRetryOverrides>,
     db: &DatabaseConnection,
 ) -> Result<usize, DbErr> {
-    // Calculate the stuck threshold: 2x the job timeout. The pool's timeout is
-    // an optional override of the app-wide default.
-    let job_timeout = worker_config.job_timeout.unwrap_or(defaults.job_timeout);
-    let stuck_threshold_seconds = job_timeout * 2;
-    let stuck_threshold = chrono::Duration::seconds(stuck_threshold_seconds.into());
-    let cutoff_time = chrono::Utc::now().naive_utc() - stuck_threshold;
+    let now = chrono::Utc::now().naive_utc();
+    let pool_timeout = worker_config.job_timeout.unwrap_or(defaults.job_timeout);
+    let pool_max_retries = worker_config.max_retries.unwrap_or(defaults.max_retries);
 
-    // Find jobs in this pool that have been running too long
-    let stuck_jobs = JobEntity::find()
+    // Fetch running jobs in this pool and check each against its OWN resolved
+    // timeout (job override -> pool override -> app default) so long-running
+    // jobs with a custom `Job::timeout_seconds()` are never recovered early.
+    let running_jobs = JobEntity::find()
         .filter(job::Column::Status.eq(JobStatus::Running))
         .filter(job::Column::Type.is_in(&worker_config.jobs))
-        .filter(job::Column::UpdatedAt.lte(cutoff_time))
         .all(db)
         .await?;
 
     let mut recovered_count = 0;
-    for stuck_job in stuck_jobs {
-        recover_individual_stuck_job(stuck_job, pool_name, stuck_threshold_seconds, db).await?;
-        recovered_count += 1;
+    for candidate in running_jobs {
+        let overrides = job_overrides
+            .get(&candidate.r#type)
+            .copied()
+            .unwrap_or_default();
+        let effective_timeout = overrides.job_timeout.unwrap_or(pool_timeout);
+        let stuck_threshold_seconds = effective_timeout.saturating_mul(2);
+        let cutoff_time = now - chrono::Duration::seconds(stuck_threshold_seconds.into());
+        if candidate.updated_at > cutoff_time {
+            continue;
+        }
+        let max_retries = overrides.max_retries.unwrap_or(pool_max_retries);
+        if recover_individual_stuck_job(
+            candidate,
+            pool_name,
+            stuck_threshold_seconds,
+            max_retries,
+            db,
+        )
+        .await?
+        {
+            recovered_count += 1;
+        }
     }
 
     Ok(recovered_count)
@@ -374,25 +509,49 @@ async fn recover_individual_stuck_job(
     stuck_job: job::Model,
     pool_name: &str,
     stuck_threshold_seconds: u32,
+    max_retries: i32,
     db: &DatabaseConnection,
-) -> Result<(), DbErr> {
+) -> Result<bool, DbErr> {
     let running_duration = chrono::Utc::now()
         .naive_utc()
         .signed_duration_since(stuck_job.updated_at);
+    let now = chrono::Utc::now().naive_utc();
+    let next_retry = stuck_job.retry_count.saturating_add(1);
+    let next_status = if next_retry > max_retries {
+        JobStatus::Failed
+    } else {
+        JobStatus::PendingRetry
+    };
+
+    let txn = db.begin().await?;
+
+    // Guard with WHERE status = 'running' so a job that finished concurrently
+    // is never overwritten back to PendingRetry.
+    let updated = JobEntity::update_many()
+        .col_expr(job::Column::Status, Expr::value(next_status))
+        .col_expr(job::Column::RetryCount, Expr::value(next_retry))
+        .col_expr(job::Column::UpdatedAt, Expr::value(now))
+        .filter(job::Column::Id.eq(stuck_job.id))
+        .filter(job::Column::Status.eq(JobStatus::Running))
+        .exec(&txn)
+        .await?;
+
+    if updated.rows_affected == 0 {
+        txn.commit().await?;
+        return Ok(false);
+    }
 
     warn!(
-        "🏥 Recovering stuck job {}({}) in pool '{}' - running for {}s (threshold: {}s)",
+        "🏥 Recovering stuck job {}({}) in pool '{}' - running for {}s (threshold: {}s, attempt {})",
         stuck_job.id,
         stuck_job.r#type,
         pool_name,
         running_duration.num_seconds(),
-        stuck_threshold_seconds
+        stuck_threshold_seconds,
+        next_retry
     );
 
-    // Create a JobExecution record for this failed attempt
-    let now = chrono::Utc::now().naive_utc();
     let execution_time_ms = running_duration.num_milliseconds();
-
     let job_execution_active_model = job_execution::ActiveModel {
         id: sea_orm::Set(uuid::Uuid::new_v4()),
         job_id: sea_orm::Set(stuck_job.id),
@@ -408,14 +567,10 @@ async fn recover_individual_stuck_job(
         created_at: sea_orm::Set(now),
     };
 
-    job_execution_active_model.insert(db).await?;
+    job_execution_active_model.insert(&txn).await?;
+    txn.commit().await?;
 
-    // Reset the job to Pending status for retry
-    let mut active_job: job::ActiveModel = stuck_job.into();
-    active_job.status = sea_orm::Set(JobStatus::Pending);
-    active_job.update(db).await?;
-
-    Ok(())
+    Ok(true)
 }
 
 /// Start the job cleanup task
@@ -423,15 +578,17 @@ fn start_cleanup_task(
     config: &CleanupConfig,
     email_log_retention_days: u64,
     db: &DatabaseConnection,
-) {
+    shutdown: crate::shutdown::Shutdown,
+) -> JoinHandle<()> {
     let cleanup_config = config.clone();
     let cleanup_db = db.clone();
 
     spawn(async move {
-        advisory_lock::run_with_advisory_lock(
+        advisory_lock::run_singleton_until_shutdown(
             cleanup_db,
             lock_keys::CLEANUP,
             "job cleanup",
+            shutdown,
             move |db| {
                 let config = cleanup_config.clone();
                 async move {
@@ -441,7 +598,7 @@ fn start_cleanup_task(
             },
         )
         .await;
-    });
+    })
 }
 
 async fn run_cleanup_loop(
@@ -456,10 +613,31 @@ async fn run_cleanup_loop(
         if let Err(e) = cleanup_old_emails(email_log_retention_days, db).await {
             error!("🧹 Failed to clean up email_messages: {e}");
         }
+        if let Err(e) = cleanup_expired_user_tokens(db).await {
+            error!("🧹 Failed to clean up expired user_tokens: {e}");
+        }
+        if let Err(e) =
+            crate::billing::jobs::expire_subscriptions_job::expire_trial_and_gift_subscriptions(db)
+                .await
+        {
+            error!("🧹 Failed to expire trial and gift subscriptions: {e}");
+        }
+        if let Err(e) = crate::sync::listener::prune_expired_queue_rows(db).await {
+            error!("🧹 Failed to prune expired sync_push_queue rows: {e}");
+        }
 
         // Wait for the configured interval between cleanup runs
         sleep(Duration::from_secs(config.interval_seconds)).await;
     }
+}
+
+async fn cleanup_expired_user_tokens(db: &DatabaseConnection) -> Result<(), DbErr> {
+    let now = chrono::Utc::now().naive_utc();
+    user_token::Entity::delete_many()
+        .filter(user_token::Column::ExpiresAt.lt(now))
+        .exec(db)
+        .await?;
+    Ok(())
 }
 
 async fn cleanup_old_emails(retention_days: u64, db: &DatabaseConnection) -> Result<(), DbErr> {

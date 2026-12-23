@@ -24,7 +24,7 @@ Every request that matches no route is then answered from those files:
 | `GET /main.js` (a file that exists) | the file, with its content type |
 | `GET /missing.js` (has an extension, no such file) | `404` |
 | `GET /rooms/kitchen` (no extension) | `index.html`, so links into the application's own routes work |
-| anything under `/api`, `/admin/api`, `/ws`, `/dev` | `404` — never the page |
+| anything under `/api`, `/ws`, `/dev` | `404` — never the page |
 | methods other than `GET` and `HEAD` | `405` |
 
 `index.html` is sent with `Cache-Control: no-cache`, so a new build is picked up on the next visit. Other files carry no caching header. These requests are not rate limited.

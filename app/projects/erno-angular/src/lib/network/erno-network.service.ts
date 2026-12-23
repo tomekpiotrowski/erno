@@ -43,6 +43,7 @@ export class ErnoNetworkService implements OnDestroy {
   private capacitorHandle: PluginListenerHandle | null = null;
   private onlineHandler: (() => void) | null = null;
   private offlineHandler: (() => void) | null = null;
+  private destroyed = false;
 
   constructor(private zone: NgZone) {
     void this.init();
@@ -63,6 +64,7 @@ export class ErnoNetworkService implements OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     void this.capacitorHandle?.remove();
     this.capacitorHandle = null;
     if (typeof window !== 'undefined') {
@@ -88,17 +90,24 @@ export class ErnoNetworkService implements OnDestroy {
         )) as { Network: CapacitorNetworkPlugin };
 
         const status = await mod.Network.getStatus();
+        if (this.destroyed) return;
         this.zone.run(() => this.notifyStatusChange(!!status.connected));
 
-        this.capacitorHandle = await mod.Network.addListener('networkStatusChange', ({ connected }) =>
+        const handle = await mod.Network.addListener('networkStatusChange', ({ connected }) =>
           this.zone.run(() => this.notifyStatusChange(!!connected)),
         );
+        if (this.destroyed) {
+          void handle.remove();
+          return;
+        }
+        this.capacitorHandle = handle;
         return;
       } catch {
         // Plugin missing or failed to load — fall back to the web listeners.
       }
     }
 
+    if (this.destroyed) return;
     this.attachWebListeners();
   }
 

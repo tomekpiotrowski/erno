@@ -13,7 +13,6 @@ import { ernoHttpInterceptor } from './http/erno-http.interceptor';
 import { ErnoRealtimeService } from './realtime/erno-realtime.service';
 import { ErnoDatabaseService } from './sync/erno-database.service';
 import { ErnoSyncService } from './sync/erno-sync.service';
-import { ErnoStorageService } from './storage/erno-storage.service';
 import { ErnoBillingService } from './billing/erno-billing.service';
 import { ErnoShareService } from './share/erno-share.service';
 import { ErnoSharedViewService } from './share/erno-shared-view.service';
@@ -39,7 +38,6 @@ export function provideErno(config: ErnoConfig): EnvironmentProviders {
     ErnoRealtimeService,
     ErnoDatabaseService,
     ErnoSyncService,
-    ErnoStorageService,
     ErnoBillingService,
     ErnoShareService,
     ErnoSharedViewService,

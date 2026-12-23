@@ -9,8 +9,10 @@
 
 mod handlers;
 mod providers;
-mod state;
+pub(crate) mod state;
 mod upsert;
 
-pub use handlers::{oauth_callback, oauth_exchange, oauth_providers, oauth_start};
+pub use handlers::{
+    oauth_callback, oauth_callback_post, oauth_exchange, oauth_providers, oauth_start,
+};
 pub use providers::OauthProvider;

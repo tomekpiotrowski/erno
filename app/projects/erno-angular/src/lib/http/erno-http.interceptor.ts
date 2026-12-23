@@ -27,11 +27,52 @@ function isAuthRecovery(url: string): boolean {
  *
  * A 401 from here must never start the refresh/logout dance: a failing refresh
  * throws, the global ErrorHandler reports it, and that report POSTs here again.
- * The collector is normally a different origin, so the guard above would not
- * even run — this is belt and braces for same-origin dev setups.
+ * It also uses its own bearer ingest token, so the user JWT must never clobber it.
  */
 function isErrorIngest(url: string): boolean {
-  return url.includes('/api/errors');
+  return url.includes('/api/otlp/v1/logs') || url.includes('/api/errors');
+}
+
+/**
+ * True only when `reqUrl` targets the configured API origin (and optional path
+ * prefix). Avoids string-prefix pitfalls where `https://api.example.com.evil.com`
+ * would match `https://api.example.com` or `baseUrl = ''` would match every URL.
+ */
+function matchesApiOrigin(reqUrl: string, baseUrl: string): boolean {
+  const trimmedBase = baseUrl.trim();
+  if (!trimmedBase) {
+    // Same-origin relative path (never protocol-relative `//other-host/...`).
+    if (reqUrl.startsWith('/') && !reqUrl.startsWith('//')) {
+      return true;
+    }
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      try {
+        return new URL(reqUrl).origin === window.location.origin;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  try {
+    const fallbackOrigin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'http://localhost';
+    const base = new URL(trimmedBase, fallbackOrigin);
+    const target = new URL(reqUrl, fallbackOrigin);
+    if (target.origin !== base.origin) {
+      return false;
+    }
+    const basePath = base.pathname.replace(/\/+$/, '');
+    if (!basePath) {
+      return true;
+    }
+    return target.pathname === basePath || target.pathname.startsWith(`${basePath}/`);
+  } catch {
+    return false;
+  }
 }
 
 function addToken(req: HttpRequest<unknown>): HttpRequest<unknown> {
@@ -43,10 +84,10 @@ function handle401(
   req: HttpRequest<unknown>,
   next: HttpHandlerFn,
   auth: ErnoAuthService,
+  originalError: HttpErrorResponse,
 ): Observable<HttpEvent<unknown>> {
   if (!auth.refreshToken) {
-    auth.logout().subscribe({ error: () => undefined });
-    return throwError(() => new Error('No refresh token'));
+    return throwError(() => originalError);
   }
 
   // `ErnoAuthService.refresh()` already coalesces concurrent callers onto one
@@ -79,7 +120,7 @@ export const ernoHttpInterceptor: HttpInterceptorFn = (req, next) => {
   const config = inject(ERNO_CONFIG);
   const injector = inject(Injector);
 
-  if (!req.url.startsWith(config.baseUrl)) {
+  if (!matchesApiOrigin(req.url, config.baseUrl) || isErrorIngest(req.url)) {
     return next(req);
   }
 
@@ -88,14 +129,13 @@ export const ernoHttpInterceptor: HttpInterceptorFn = (req, next) => {
       if (
         err instanceof HttpErrorResponse &&
         err.status === 401 &&
-        !isAuthRecovery(req.url) &&
-        !isErrorIngest(req.url)
+        !isAuthRecovery(req.url)
       ) {
         // Look up auth only on the 401 path. `restoreSession()` posts /refresh
         // from the `ErnoAuthService` constructor, and that request is what
         // first builds this chain — injecting auth at the top of the function
         // would re-enter the still-hydrating service.
-        return handle401(req, next, injector.get(ErnoAuthService));
+        return handle401(req, next, injector.get(ErnoAuthService), err);
       }
       return throwError(() => err);
     }),

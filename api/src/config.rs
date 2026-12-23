@@ -43,6 +43,10 @@ pub struct StripeConfig {
     pub success_url: String,
     pub cancel_url: String,
     pub portal_return_url: String,
+    /// Enable Stripe Automatic Tax on checkout sessions. Default: false so
+    /// accounts without Stripe Tax configured do not fail checkout creation.
+    #[serde(default)]
+    pub automatic_tax: bool,
 }
 
 pub use crate::error_reporting::config::ErrorReportingConfig;
@@ -116,37 +120,12 @@ pub struct Config<ExtraConfig = ()> {
     /// Days to keep `email_messages` rows (default 30). Purged by the job-cleanup loop.
     #[serde(default = "default_email_log_retention_days")]
     pub email_log_retention_days: u64,
-    /// Operator admin API (`/admin/api/*`). Disabled when absent or when
-    /// `password_hash` is empty.
-    #[serde(default)]
-    pub admin: Option<AdminConfig>,
     /// Reporting this app's own errors to a monitoring collector.
     /// Inert until `collector_url` is set.
     #[serde(default)]
     pub error_reporting: ErrorReportingConfig,
     #[serde(flatten, default)]
     pub extra: ExtraConfig,
-}
-
-/// Configuration for the HTTP admin API.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AdminConfig {
-    /// Basic-auth username. Defaults to `"admin"`.
-    #[serde(default = "default_admin_username")]
-    pub username: String,
-    /// Argon2 PHC password hash. Required to enable the admin API.
-    pub password_hash: String,
-}
-
-impl AdminConfig {
-    /// Whether the admin API should be mounted.
-    pub fn is_enabled(&self) -> bool {
-        !self.password_hash.is_empty()
-    }
-}
-
-fn default_admin_username() -> String {
-    "admin".to_string()
 }
 
 impl<ExtraConfig> Config<ExtraConfig> {

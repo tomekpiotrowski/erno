@@ -4,8 +4,11 @@ use serde::Deserialize;
 use validator::Validate;
 
 use crate::{
-    api::validated_json::ValidatedJson, app::App, auth::handlers::issue_token_pair,
-    database::models::user, password::verify_password,
+    api::validated_json::ValidatedJson,
+    app::App,
+    auth::handlers::issue_token_pair,
+    database::models::user,
+    password::{verify_dummy_password_async, verify_password_async},
 };
 
 #[derive(Debug, Deserialize, Validate)]
@@ -22,25 +25,28 @@ pub async fn login<ExtraConfig>(
 where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
+    let email = body.email.trim().to_lowercase();
     let user = user::Entity::find()
-        .filter(user::Column::Email.eq(&body.email))
+        .filter(user::Column::Email.eq(&email))
         .one(&app.db)
         .await;
 
     let user = match user {
         Ok(Some(u)) => u,
         Ok(None) => {
+            verify_dummy_password_async(body.password).await;
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(serde_json::json!({ "error": "invalid_credentials" })),
             )
-                .into_response()
+                .into_response();
         }
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
-    let Some(password_hash) = user.password_hash.as_deref() else {
-        // OAuth-only account — same response as wrong password (no enumeration).
+    let Some(password_hash) = user.password_hash.clone() else {
+        // OAuth-only account — same response and timing as wrong password.
+        verify_dummy_password_async(body.password).await;
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "invalid_credentials" })),
@@ -48,7 +54,7 @@ where
             .into_response();
     };
 
-    match verify_password(&body.password, password_hash) {
+    match verify_password_async(body.password, password_hash).await {
         Ok(true) => {}
         Ok(false) => {
             return (

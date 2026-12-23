@@ -1,9 +1,13 @@
 import { Inject, Injectable, OnDestroy } from '@angular/core';
 import { BehaviorSubject, Observable, Subject, Subscription, defer, firstValueFrom, from } from 'rxjs';
-import { distinctUntilChanged, map } from 'rxjs/operators';
+import { distinctUntilChanged, map, skip } from 'rxjs/operators';
 import { webSocket, WebSocketSubject } from 'rxjs/webSocket';
 import { ERNO_CONFIG, ErnoConfig } from '../erno.config';
-import { ErnoAuthService, jwtAccessTokenExpired } from '../auth/erno-auth.service';
+import {
+  ErnoAuthService,
+  isFatalRefreshError,
+  jwtAccessTokenExpired,
+} from '../auth/erno-auth.service';
 import { ErnoAppState, ErnoAppStateService } from '../app-state/erno-app-state.service';
 import { ErnoNetworkService } from '../network/erno-network.service';
 
@@ -15,6 +19,10 @@ export interface SyncPushEvent {
   deleted: boolean;
   /** Full row snapshot at change time, when provided by the backend. */
   data: unknown;
+  /** True when the signed-in user owns read access independently of shares. */
+  owned?: boolean;
+  /** Active share IDs on this connection that grant read access to this row. */
+  share_ids?: string[];
 }
 
 /** Share lifecycle notifications pushed by the backend. */
@@ -53,6 +61,8 @@ export interface ErnoWsMessage {
 }
 
 const RECONNECT_DELAY_MS = 3000;
+const MAX_RECONNECT_DELAY_MS = 30_000;
+const REQUEST_TIMEOUT_MS = 30_000;
 
 @Injectable()
 export class ErnoRealtimeService implements OnDestroy {
@@ -64,11 +74,16 @@ export class ErnoRealtimeService implements OnDestroy {
   private applicationBroadcastsSubject$ = new Subject<ApplicationMessage>();
   private pendingRequests = new Map<
     string,
-    { resolve: (response: WsResponse) => void; reject: (error: Error) => void }
+    {
+      resolve: (response: WsResponse) => void;
+      reject: (error: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
   >();
   private requestCounter = 0;
 
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
   /** Bumped on every `openSocket` so an in-flight refresh cannot bind a stale socket. */
   private openGeneration = 0;
   /** Whether the consumer wants a connection (set by connect/disconnect). */
@@ -89,6 +104,24 @@ export class ErnoRealtimeService implements OnDestroy {
     this.offlineSuspended = !this.network.connected;
     this.lifecycleSubs.add(this.appState.state$.subscribe(state => this.onAppStateChange(state)));
     this.lifecycleSubs.add(this.network.connected$.subscribe(connected => this.onNetworkChange(connected)));
+    // Reconnect whenever the authenticated user changes (login, logout, or account switch)
+    // so the backend upgrades/downgrades the connection principal immediately.
+    if (this.auth.currentUser$) {
+      this.lifecycleSubs.add(
+        this.auth.currentUser$
+          .pipe(
+            map(user => user?.id ?? null),
+            distinctUntilChanged(),
+            skip(1),
+          )
+          .subscribe(() => {
+            if (this.shouldBeConnected && !this.suspended) {
+              this.reconnectAttempts = 0;
+              this.openSocket();
+            }
+          }),
+      );
+    }
   }
 
   /** True when backgrounded or offline — socket must stay closed. */
@@ -159,6 +192,7 @@ export class ErnoRealtimeService implements OnDestroy {
    */
   connect(): void {
     this.shouldBeConnected = true;
+    this.reconnectAttempts = 0;
     this.backgroundSuspended = this.appState.state === 'background';
     this.offlineSuspended = !this.network.connected;
     if (this.suspended) {
@@ -169,6 +203,7 @@ export class ErnoRealtimeService implements OnDestroy {
 
   disconnect(): void {
     this.shouldBeConnected = false;
+    this.reconnectAttempts = 0;
     this.clearReconnectTimer();
     this.teardownSocket();
   }
@@ -201,7 +236,12 @@ export class ErnoRealtimeService implements OnDestroy {
     }
     const id = `req-${++this.requestCounter}-${Date.now()}`;
     const promise = new Promise<WsResponse>((resolve, reject) => {
-      this.pendingRequests.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.pendingRequests.delete(id)) {
+          reject(new Error('Request timed out'));
+        }
+      }, REQUEST_TIMEOUT_MS);
+      this.pendingRequests.set(id, { resolve, reject, timer });
     });
     this.socket$.next({ type: 'request', id, request });
     return promise;
@@ -209,8 +249,22 @@ export class ErnoRealtimeService implements OnDestroy {
 
   private route(msg: ErnoWsMessage): void {
     if (msg.type === 'response' && msg.id && msg.response) {
-      this.pendingRequests.get(msg.id)?.resolve(msg.response);
-      this.pendingRequests.delete(msg.id);
+      const pending = this.pendingRequests.get(msg.id);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.pendingRequests.delete(msg.id);
+        pending.resolve(msg.response);
+      }
+      return;
+    }
+
+    if (msg.type === 'error' && msg.id) {
+      const pending = this.pendingRequests.get(msg.id);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.pendingRequests.delete(msg.id);
+        pending.reject(new Error(msg.message ?? 'WebSocket error'));
+      }
       return;
     }
 
@@ -241,6 +295,10 @@ export class ErnoRealtimeService implements OnDestroy {
         sync_seq: broadcast['sync_seq'] as number,
         deleted: broadcast['operation'] === 'delete' || snapshot?.deleted_at != null,
         data: snapshot,
+        ...(typeof broadcast['owned'] === 'boolean' ? { owned: broadcast['owned'] } : {}),
+        ...(Array.isArray(broadcast['share_ids'])
+          ? { share_ids: broadcast['share_ids'] as string[] }
+          : {}),
       });
     }
   }
@@ -288,9 +346,13 @@ export class ErnoRealtimeService implements OnDestroy {
   private async openSocketAfterRefresh(gen: number): Promise<void> {
     try {
       await firstValueFrom(this.auth.refresh());
-    } catch {
-      // Non-fatal refresh errors leave the stale token; bindSocket still
-      // tries. A 401 from refresh is a dead session — connect anonymously.
+    } catch (err) {
+      // A 401 from refresh means the session is dead: clear local tokens so
+      // reconnects stop hammering /auth/refresh every few seconds and fall back
+      // to an anonymous socket instead.
+      if (isFatalRefreshError(err)) {
+        this.auth.logout?.().subscribe({ error: () => undefined });
+      }
     }
     if (gen !== this.openGeneration) return;
     if (!this.shouldBeConnected || this.suspended) return;
@@ -302,7 +364,10 @@ export class ErnoRealtimeService implements OnDestroy {
     const url = token ? `${this.config.wsUrl}?token=${token}` : this.config.wsUrl;
 
     this.socket$ = this.createSocket(url, {
-      onOpen: () => this.connectedSubject$.next(true),
+      onOpen: () => {
+        this.reconnectAttempts = 0;
+        this.connectedSubject$.next(true);
+      },
       onClose: () => this.connectedSubject$.next(false),
     });
     this.socketSub = this.socket$.subscribe({
@@ -316,7 +381,8 @@ export class ErnoRealtimeService implements OnDestroy {
   private failPendingRequests(): void {
     const pending = [...this.pendingRequests.values()];
     this.pendingRequests.clear();
-    for (const { reject } of pending) {
+    for (const { reject, timer } of pending) {
+      clearTimeout(timer);
       reject(new Error('Connection closed'));
     }
   }
@@ -333,12 +399,17 @@ export class ErnoRealtimeService implements OnDestroy {
 
   private scheduleReconnect(): void {
     this.clearReconnectTimer();
+    const delay = Math.min(
+      RECONNECT_DELAY_MS * Math.pow(2, this.reconnectAttempts),
+      MAX_RECONNECT_DELAY_MS,
+    );
+    this.reconnectAttempts++;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.shouldBeConnected && !this.suspended) {
         this.openSocket();
       }
-    }, RECONNECT_DELAY_MS);
+    }, delay);
   }
 
   private onAppStateChange(state: ErnoAppState): void {
@@ -368,6 +439,7 @@ export class ErnoRealtimeService implements OnDestroy {
   /** Reopen the socket if the consumer still wants it and nothing suspends it. */
   private tryResumeSocket(): void {
     if (this.shouldBeConnected && !this.suspended && !this.socket$) {
+      this.reconnectAttempts = 0;
       this.openSocket();
     }
   }

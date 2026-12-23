@@ -236,7 +236,7 @@ pool, Erno panics at boot naming the uncovered types (see
 [jobs docs](/api/jobs/#worker-coverage-check)) — existing apps upgrading Erno must add the new
 job types to a pool.
 
-Admin operators can run the same purge from the [admin app](../console) user detail page, which calls `DELETE /admin/api/users/{id}` on the server.
+- Enqueue `DeleteRecordAttachmentsJob` for `"user"` attachments and `AnonymizeCollectorEventsJob` for error reporting.
 
 ### App Store review notes
 

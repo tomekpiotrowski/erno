@@ -57,16 +57,13 @@ pub struct DevArgs {
     /// Device / emulator id for --ios or --android (only needed when several are attached)
     #[arg(long, value_name = "ID")]
     pub target: Option<String>,
-    /// Do not start the operator admin SPA
-    #[arg(long)]
-    pub no_admin: bool,
     /// Extra `[[package.dev]]` service to start (repeatable; added to the usual stack)
     #[arg(long)]
     pub package: Vec<String>,
     /// Start every `[[package.dev]]`, including `default = false`
     #[arg(long)]
     pub all: bool,
-    /// Keep the pinned banner instead of the interactive dashboard
+    /// Use plain scrolling output instead of the interactive dashboard
     #[arg(long)]
     pub no_ui: bool,
 }
@@ -102,18 +99,11 @@ pub async fn handle_dev(root: Option<PathBuf>, args: DevArgs) -> ui::Cmd {
     let packages = crate::commands::packages::load_packages(&root)?;
     let extras = selection::extra_services(&packages, &args.package, args.all)?;
 
-    // Resolved here rather than at the spawn below, because the banner is
-    // pinned long before the admin child starts and its row has to be there
-    // from the first frame — the pinned region's height cannot change later.
-    let admin_dir = (!args.no_admin).then(|| find_admin_dir(&root)).flatten();
     let mut urls = ports::discover_urls(&root, &sel);
     urls.extra = extras
         .iter()
         .map(|e| (e.name.clone(), e.url.clone()))
         .collect();
-    if admin_dir.is_some() {
-        urls.admin = Some(ADMIN_URL.to_string());
-    }
 
     let device = if args.ios {
         Some(device::DevicePlatform::Ios)
@@ -188,9 +178,6 @@ pub async fn handle_dev(root: Option<PathBuf>, args: DevArgs) -> ui::Cmd {
     if sel.www {
         ensure_bun_deps(&www_dir, "www")?;
     }
-    if let Some(admin_dir) = &admin_dir {
-        ensure_bun_deps(admin_dir, "admin")?;
-    }
 
     let sink = Arc::new(LogSink::new(&root));
     if !ui::verbose() {
@@ -205,15 +192,9 @@ pub async fn handle_dev(root: Option<PathBuf>, args: DevArgs) -> ui::Cmd {
     let use_tui = tui::TuiGate::from_env(args.no_ui).should_start();
     if use_tui {
         sink.set_capture_only(true);
+    } else {
+        banner::print_banner(&urls, &banner::starting_snapshot(&urls));
     }
-
-    // Held for the lifetime of the command like `_lock` above: its `Drop` takes
-    // the pinned banner off the screen, which is why the `?`s below are safe.
-    // `None` means this terminal cannot pin, so the banner scrolled and the
-    // readiness watcher narrates each change as a row instead. The TUI path
-    // skips the banner entirely.
-    let banner = if use_tui { None } else { banner::start(&urls) };
-    let sticky = banner.is_some();
     if args.open {
         if let Some(url) = open::url_to_open(
             urls.www.as_deref(),
@@ -225,7 +206,9 @@ pub async fn handle_dev(root: Option<PathBuf>, args: DevArgs) -> ui::Cmd {
     }
 
     if let Some(api_url) = urls.api.clone() {
-        mail::spawn_mail_watcher(api_url.clone());
+        if !use_tui {
+            mail::spawn_mail_watcher(api_url.clone());
+        }
         let seed_root = root.clone();
         let force_seed = args.seed;
         tokio::spawn(async move {
@@ -233,7 +216,7 @@ pub async fn handle_dev(root: Option<PathBuf>, args: DevArgs) -> ui::Cmd {
         });
     }
     if !use_tui {
-        spawn_readiness_watcher(urls.clone(), sticky);
+        spawn_readiness_watcher(urls.clone());
     }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -299,21 +282,6 @@ pub async fn handle_dev(root: Option<PathBuf>, args: DevArgs) -> ui::Cmd {
         })
     });
 
-    let admin = match admin_dir {
-        Some(admin_dir) => {
-            let admin_sink = sink.clone();
-            Some(Supervisor::start("admin", shutdown_rx.clone(), move || {
-                let mut cmd = Command::new("bun");
-                cmd.args(["run", "start"]);
-                spawn_labeled(cmd, &admin_dir, "admin", admin_sink.clone())
-            }))
-        }
-        None => None,
-    };
-
-    // The collector migrates its own database on boot, exactly like the api, so
-    // there is no separate `db migrate up` step here. The database itself must
-    // already exist; `erno dev` warns rather than failing if it does not.
     let www = sel.www.then(|| {
         let www_dir_spawn = www_dir.clone();
         let www_sink = sink.clone();
@@ -335,9 +303,6 @@ pub async fn handle_dev(root: Option<PathBuf>, args: DevArgs) -> ui::Cmd {
         if let Some(s) = www.clone() {
             supervisors.insert("www".into(), s);
         }
-        if let Some(s) = admin.clone() {
-            supervisors.insert("admin".into(), s);
-        }
         for (i, s) in extra_supervisors.iter().enumerate() {
             if let Some((name, _)) = urls.extra.get(i) {
                 supervisors.insert(name.clone(), s.clone());
@@ -353,9 +318,6 @@ pub async fn handle_dev(root: Option<PathBuf>, args: DevArgs) -> ui::Cmd {
     } else {
         let _ = tokio::signal::ctrl_c().await;
     }
-    // Unpin before anything else prints: the final banner lands in the
-    // scrollback, and the watcher stops narrating as the children go down.
-    drop(banner);
     ui::blank();
     ui::info("Shutting down...");
     let _ = shutdown_tx.send(true);
@@ -368,39 +330,10 @@ pub async fn handle_dev(root: Option<PathBuf>, args: DevArgs) -> ui::Cmd {
     if let Some(www) = www {
         www.shutdown().await;
     }
-    if let Some(admin) = admin {
-        admin.shutdown().await;
-    }
     for extra in extra_supervisors {
         extra.shutdown().await;
     }
     Ok(())
-}
-
-/// Where the operator admin SPA serves from. `admin/package.json` starts
-/// `ng serve --port 4300`, and the two have to agree.
-pub const ADMIN_URL: &str = "http://localhost:4300";
-
-fn find_admin_dir(root: &Path) -> Option<PathBuf> {
-    let local = root.join("admin");
-    if local.join("package.json").is_file() {
-        return Some(local);
-    }
-    let cargo = std::fs::read_to_string(root.join("api/Cargo.toml")).ok()?;
-    for line in cargo.lines() {
-        let line = line.trim();
-        if !line.starts_with("erno") || !line.contains("path") {
-            continue;
-        }
-        let path = line.split("path").nth(1)?;
-        let path = path.split('"').nth(1).or_else(|| path.split('\'').nth(1))?;
-        let api_dir = root.join("api").join(path);
-        let admin = api_dir.parent()?.join("admin");
-        if admin.join("package.json").is_file() {
-            return Some(admin);
-        }
-    }
-    None
 }
 
 fn ensure_bun_deps(dir: &Path, label: &str) -> Result<(), String> {

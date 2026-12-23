@@ -3,25 +3,25 @@ title: Architecture
 description: How the Erno monorepo pieces fit together — API, app, CLI, and request flows
 ---
 
-Erno is a **full-stack SaaS framework**: a Rust library for Axum APIs, an Angular client library, and a CLI that scaffolds and deploys projects. You ship product logic; Erno owns auth, jobs, billing, sync, storage, and operator tooling.
+Erno is a **full-stack SaaS framework**: a Rust library for Axum APIs, an Angular client library, and a CLI that scaffolds and runs projects. You ship product logic; Erno owns auth, jobs, billing, sync, storage, and telemetry.
 
 ## Monorepo layout
 
 | Package | Path | Role |
 |---------|------|------|
-| **API** | `api/` | Rust library crate — boot, auth, jobs, billing, sync, storage, admin |
+| **API** | `api/` | Rust library crate — boot, auth, jobs, billing, sync, storage |
 | **App** | `app/` | `erno-angular` — Angular 22 services for Ionic web + mobile |
-| **CLI** | `cli/` | `erno` binary — setup, doctor, new, upgrade, deploy |
+| **CLI** | `cli/` | `erno` binary — setup, doctor, new, dev, test, build, lint, upgrade |
+| **Error reporting types** | `error-reporting-types/` | Wire contract shared with the external monitoring collector |
 | **Docs** | `docs/` | This Starlight site |
 
 Consuming apps are **not** this monorepo: `erno new` generates a separate project that depends on `erno` (git/path) and `erno-angular` (package tarball).
 
 ```
-  erno CLI  ──scaffolds / deploys──►  your project
-                                        ├── api/   (Axum + erno)           → api.product.com
-                                        ├── app/   (Ionic + erno-angular)  → app.product.com
-                                        ├── admin/ (operator console)      → admin.product.com
-                                        └── www/   (Astro static landing)  → product.com
+  erno CLI  ──scaffolds / runs──►  your project
+                                     ├── api/   (Axum + erno)           → api.product.com
+                                     ├── app/   (Ionic + erno-angular)  → app.product.com
+                                     └── www/   (Astro static landing)  → product.com
                                               │
                     app ── HTTPS + WebSocket ─┘
                                               ▼
@@ -36,7 +36,7 @@ Marketing (`www/`) is a separate static site for SEO. It does not talk to the AP
 
 ## Boot path (API)
 
-1. Your binary calls `boot::<Migrator>(boot_config())`.
+1. Your binary calls `boot::<Migrator, ()>(boot_config())`.
 2. Erno parses CLI args (`serve`, `db`, …), loads `config/{environment}.toml`, and connects to Postgres.
 3. Framework migrations run first (`erno_migrations()`), then your migrator.
 4. Job workers, WebSocket/sync listeners, and the Axum router start.
@@ -80,9 +80,7 @@ Background work uses a PostgreSQL-backed queue (advisory locks, workers, cron). 
 
 | Surface | Purpose |
 |---------|---------|
-| `/admin/api/*` + `admin/` SPA | Users, gifts, jobs, emails (Basic auth). Charts via Prometheus. |
-| Business stats snapshots | Daily SaaS metrics for the TUI |
 | `/metrics` | Prometheus |
-| `erno deploy` | Docker/Kubernetes scaffold and install |
+| OpenTelemetry + error reporting | Pushes traces, logs, metrics, and error reports to an external collector |
 
-See [Admin console](/api/console/), [Business stats](/api/business-stats/), and [Deploy](/cli/deploy/).
+See [Telemetry](/api/telemetry/) and [Business stats](/api/business-stats/).

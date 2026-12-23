@@ -71,10 +71,12 @@ pub async fn checkout<ExtraConfig: Clone + Send + Sync + 'static>(
     params.customer = customer_id.parse::<stripe::CustomerId>().ok();
     params.success_url = Some(&stripe_config.success_url);
     params.cancel_url = Some(&stripe_config.cancel_url);
-    params.automatic_tax = Some(stripe::CreateCheckoutSessionAutomaticTax {
-        enabled: true,
-        liability: None,
-    });
+    if stripe_config.automatic_tax {
+        params.automatic_tax = Some(stripe::CreateCheckoutSessionAutomaticTax {
+            enabled: true,
+            liability: None,
+        });
+    }
     params.metadata = Some(std::collections::HashMap::from([
         ("user_id".to_string(), user_id_str),
         ("plan".to_string(), req.plan.clone()),

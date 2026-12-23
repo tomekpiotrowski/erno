@@ -45,7 +45,8 @@ where
                 .into_response();
         };
 
-        match password::verify_password(password, password_hash) {
+        match password::verify_password_async(password.to_string(), password_hash.to_string()).await
+        {
             Ok(true) => {}
             Ok(false) => {
                 return (
@@ -107,7 +108,7 @@ mod tests {
         auth::jwt::generate_token,
         database::{migrations::Migrator, models::user},
         password::hash_password,
-        storage::delete_user_files_job,
+        storage::delete_record_attachments_job,
         tests::setup_test::{setup_test, test_boot},
     };
 
@@ -217,10 +218,11 @@ mod tests {
         // The file-cleanup job was enqueued; no Stripe sub, so no cancel job.
         let file_jobs = t
             .job_queue
-            .enqueued_jobs_of_type(delete_user_files_job::JOB_NAME)
+            .enqueued_jobs_of_type(delete_record_attachments_job::JOB_NAME)
             .unwrap();
         assert_eq!(file_jobs.len(), 1);
-        assert_eq!(file_jobs[0].arguments["user_id"], json!(u.id));
+        assert_eq!(file_jobs[0].arguments["record_type"], json!("user"));
+        assert_eq!(file_jobs[0].arguments["record_id"], json!(u.id));
 
         // The old access token is now rejected.
         let after = t

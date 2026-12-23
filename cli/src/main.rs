@@ -1,6 +1,5 @@
 mod bun;
 mod commands;
-mod deploy;
 mod global_config;
 mod ng;
 mod postgres;
@@ -54,7 +53,7 @@ enum Commands {
         #[arg(long, value_name = "ID")]
         bundle_id: Option<String>,
         /// Start `erno dev` after scaffolding without prompting
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_dev")]
         dev: bool,
         /// Do not start `erno dev` after scaffolding
         #[arg(long)]
@@ -74,66 +73,6 @@ enum Commands {
     Clean(commands::clean::CleanArgs),
     /// Update Erno-managed packages in this project
     Upgrade(commands::upgrade::UpgradeArgs),
-    /// Set up and manage production deployment
-    Deploy(DeployArgs),
-    /// Register this application with a monitoring collector
-    Monitoring(MonitoringArgs),
-}
-
-#[derive(Args)]
-struct MonitoringArgs {
-    #[command(subcommand)]
-    command: commands::monitoring::MonitoringCommands,
-}
-
-#[derive(Args)]
-struct DeployArgs {
-    #[command(subcommand)]
-    command: DeployCommands,
-}
-
-#[derive(Subcommand)]
-enum DeployCommands {
-    /// Generate Dockerfiles, deploy config, and GitHub Actions workflow
-    Init {},
-    /// Deploy a specific version to the cluster
-    Install {
-        /// Image tag to deploy (e.g. v1.2.3)
-        version: String,
-        /// Target environment
-        #[arg(long, default_value = "production")]
-        env: String,
-    },
-    /// Show what would change in the cluster
-    Diff {
-        /// Image tag to compare (e.g. v1.2.3)
-        version: String,
-        #[arg(long, default_value = "production")]
-        env: String,
-    },
-    /// Show the recorded revision and live deployments
-    Status {
-        #[arg(long, default_value = "production")]
-        env: String,
-    },
-    /// Re-install the previous revision's image tags
-    Rollback {
-        #[arg(long, default_value = "production")]
-        env: String,
-    },
-    /// Convert a Helm chart/ tree into deploy/
-    Migrate {},
-    /// Install cert-manager and ingress-nginx (once per cluster)
-    Setup {
-        #[arg(long, default_value = "production")]
-        env: String,
-        /// Re-apply even if the add-ons are already present
-        #[arg(long)]
-        upgrade: bool,
-        /// ingress-nginx static manifest: cloud (LoadBalancer), kind, or baremetal
-        #[arg(long, value_enum)]
-        provider: Option<crate::deploy::IngressProvider>,
-    },
 }
 
 #[tokio::main]
@@ -185,30 +124,5 @@ async fn dispatch(command: Commands) -> ui::Cmd {
         Commands::Test(args) => commands::test::handle_test(args).await,
         Commands::Clean(args) => commands::clean::handle_clean(args).await,
         Commands::Upgrade(args) => commands::upgrade::handle_upgrade(args).await,
-        Commands::Monitoring(args) => commands::monitoring::handle(args.command).await,
-        Commands::Deploy(args) => match args.command {
-            DeployCommands::Init {} => {
-                commands::deploy::handle_deploy_init(deploy::Target::detect()).await
-            }
-            DeployCommands::Install { version, env } => {
-                commands::deploy::handle_deploy_install(&version, &env, deploy::Target::detect())
-                    .await
-            }
-            DeployCommands::Diff { version, env } => {
-                crate::deploy::handle_diff(&version, &env, deploy::Target::detect()).await
-            }
-            DeployCommands::Status { env } => {
-                crate::deploy::handle_status(&env, deploy::Target::detect()).await
-            }
-            DeployCommands::Rollback { env } => {
-                crate::deploy::handle_rollback(&env, deploy::Target::detect()).await
-            }
-            DeployCommands::Migrate {} => crate::deploy::handle_migrate(deploy::Target::detect()),
-            DeployCommands::Setup {
-                env,
-                upgrade,
-                provider,
-            } => crate::deploy::handle_setup(&env, deploy::Target::detect(), upgrade, provider),
-        },
     }
 }

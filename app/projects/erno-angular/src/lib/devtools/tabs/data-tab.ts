@@ -59,11 +59,6 @@ interface DbSnapshot {
               </div>
               @if (isOpenTable(db.name, table.name)) {
                 <div class="jexp">
-                  @if (table.name === 'pendingMutations' && table.count === 0) {
-                    <span class="sdetail" style="padding: 0 0 8px;">
-                      offline write queue — empty until the client write path lands
-                    </span>
-                  }
                   <div class="jbar" style="padding-left: 0;">
                     <input
                       class="filter"

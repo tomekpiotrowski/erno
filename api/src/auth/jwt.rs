@@ -76,10 +76,12 @@ pub fn generate_token<ExtraConfig>(
 /// Minimum acceptable byte length for an HS256 JWT secret (256 bits).
 const MIN_JWT_SECRET_LEN: usize = 32;
 
-/// Validate that the JWT secret meets minimum length requirements.
+/// Validate that the JWT secret meets minimum length requirements and is not
+/// a known template placeholder.
 ///
-/// Returns `Err` with a descriptive message when the secret is too short.
-/// Call this at startup so misconfiguration is caught before serving traffic.
+/// Returns `Err` with a descriptive message when the secret is too short or
+/// looks like a placeholder. Call this at startup so misconfiguration is
+/// caught before serving traffic.
 pub fn validate_jwt_secret<ExtraConfig>(config: &Config<ExtraConfig>) -> Result<(), String> {
     if config.auth.secret.len() < MIN_JWT_SECRET_LEN {
         return Err(format!(
@@ -87,6 +89,16 @@ pub fn validate_jwt_secret<ExtraConfig>(config: &Config<ExtraConfig>) -> Result<
             config.auth.secret.len(),
             MIN_JWT_SECRET_LEN,
         ));
+    }
+    let lower = config.auth.secret.to_ascii_lowercase();
+    if lower.contains("change_me")
+        || lower.contains("example_jwt_secret")
+        || lower.contains("test_jwt_secret")
+    {
+        return Err(
+            "JWT secret appears to be a placeholder. Generate a real secret before deploying."
+                .to_string(),
+        );
     }
     Ok(())
 }

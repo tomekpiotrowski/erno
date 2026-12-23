@@ -40,7 +40,10 @@ pub async fn admin_gift<ExtraConfig: Clone + Send + Sync + 'static>(
         None => return StatusCode::UNAUTHORIZED.into_response(),
     };
 
-    if provided_token != stripe_config.admin_token {
+    if !crate::auth::oauth::state::constant_time_eq(
+        provided_token.as_bytes(),
+        stripe_config.admin_token.as_bytes(),
+    ) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
@@ -76,13 +79,7 @@ pub async fn admin_gift<ExtraConfig: Clone + Send + Sync + 'static>(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
 
-    crate::admin_events::emit_ok(
-        &app.db,
-        crate::admin_events::SUBSCRIPTION_GIFTED,
-        Some(req.user_id),
-        serde_json::json!({ "plan": req.plan, "duration_days": req.duration_days }),
-    )
-    .await;
+    crate::metrics::business::record_subscription_gifted();
 
     StatusCode::CREATED.into_response()
 }

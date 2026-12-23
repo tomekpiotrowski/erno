@@ -68,7 +68,13 @@ impl ErrorReporter {
         app_info: AppInfo,
         environment: Environment,
     ) -> Self {
-        Self::start_with_shutdown(config, app_info, environment, crate::shutdown::never()).0
+        Self::start_with_shutdown(
+            config,
+            app_info,
+            environment,
+            crate::shutdown::Shutdown::never(),
+        )
+        .0
     }
 
     /// Like [`Self::start`], but the sender drains and exits on shutdown.

@@ -1,7 +1,5 @@
 //! Erno subsystem health.
 //!
-//! Docs: docs/src/content/docs/monitoring/subsystem-health.md
-//!
 //! The signals here exist because Erno knows things about itself that a generic
 //! monitoring tool cannot: what a job's lifecycle looks like, that a `running`
 //! row older than its timeout means a worker died, that a growing
@@ -19,6 +17,4 @@ pub mod snapshot;
 
 pub use gather::{export_gauges, gather};
 pub use reporter::{spawn_health_reporter, HealthReporterConfig};
-pub use snapshot::{
-    HealthSnapshot, HealthState, HealthThresholds, JobHealth, SubsystemStatus, SyncHealth,
-};
+pub use snapshot::{DatabaseHealth, HealthSnapshot, JobHealth, SyncHealth, WebSocketHealth};

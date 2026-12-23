@@ -60,17 +60,6 @@ pub fn listen() -> (ShutdownSignal, Shutdown) {
     (signal, Shutdown(rx))
 }
 
-/// A handle that never fires. For tests and for embedding contexts that manage
-/// their own lifecycle.
-#[must_use]
-pub fn never() -> Shutdown {
-    let (tx, rx) = watch::channel(false);
-    // Keep the sender alive for the process lifetime: a closed channel would
-    // make `recv` return immediately, which is the opposite of "never".
-    std::mem::forget(tx);
-    Shutdown(rx)
-}
-
 impl Shutdown {
     /// A handle that never fires — for non-serving paths (tests, one-shot
     /// commands) that build an [`crate::app::App`] without a signal listener.
@@ -83,23 +72,30 @@ impl Shutdown {
         Self(rx)
     }
 
-    /// Whether shutdown has already been requested.
+    /// Create an unattached trigger/handle pair (useful for phased shutdown or tests).
     #[must_use]
-    pub fn is_triggered(&self) -> bool {
-        *self.0.borrow()
+    pub fn channel() -> (ShutdownSignal, Self) {
+        let (tx, rx) = watch::channel(false);
+        (ShutdownSignal(tx), Self(rx))
     }
 
     /// Resolve when shutdown has been requested.
     ///
     /// Returns immediately if it already has, so a task started late does not
-    /// miss the signal.
+    /// miss the signal. If the sender is dropped without triggering, waits
+    /// forever rather than waking as a false shutdown.
     pub async fn recv(&mut self) {
         if *self.0.borrow() {
             return;
         }
-        // Only errors when the sender is gone, which means nothing will ever
-        // trigger — treat that as "keep running" rather than as shutdown.
-        let _ = self.0.changed().await;
+        loop {
+            if self.0.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            if *self.0.borrow() {
+                return;
+            }
+        }
     }
 
     /// Whether shutdown has been requested, without waiting.
@@ -175,7 +171,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_never_handle_does_not_resolve() {
-        let mut shutdown = never();
+        let mut shutdown = Shutdown::never();
         assert!(!shutdown.is_shutting_down());
         let waited = tokio::time::timeout(Duration::from_millis(50), shutdown.recv()).await;
         assert!(waited.is_err(), "never() must not resolve");

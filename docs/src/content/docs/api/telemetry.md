@@ -10,8 +10,8 @@ sidebar:
 :::note[Errors are reported separately]
 Tracing writes error logs to stdout and Prometheus counts 5xx responses, but
 neither keeps the *content* of a failure. That is
-[error reporting](/monitoring/error-reporting/), which runs in a separate
-[monitoring deployment](/monitoring/).
+[error reporting](/app/error-reporting/), which sends reports to a separate
+monitoring collector.
 :::
 
 Erno configures structured logging and Prometheus metrics automatically on
@@ -20,7 +20,7 @@ means nothing is pushed.
 
 The `tracing` crate here is **structured logging**, not distributed traces.
 Distributed traces are OpenTelemetry spans exported to
-[the trace store](/monitoring/tracing/).
+an OTLP trace store.
 
 ## Logs (stdout)
 
@@ -60,7 +60,7 @@ the project's trusted server ingest token. The exporter appends
 ```toml
 [tracing.otel]
 endpoint = "http://localhost:3001/api/otlp"   # the collector's `erno dev`
-token = "<project server token>"              # from `erno monitoring add`
+token = "<project server token>"              # collector server ingest token
 sample_ratio = 1.0
 log_level = "info"
 ```
@@ -70,7 +70,7 @@ log_level = "info"
 collector, which is a separate deployment. Fill them in to send a development
 run's traces and logs to a collector you are running.
 
-See [tracing](/monitoring/tracing/) and [logs](/monitoring/logs/) for the
+See the `erno-monitoring` repository for the
 stores and the console.
 
 ## Prometheus metrics

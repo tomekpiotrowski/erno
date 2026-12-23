@@ -1,5 +1,9 @@
 use sea_orm::ConnectionTrait;
 
+/// Advisory lock key serializing `erno_sync_clock` allocation with transaction
+/// commit order so delta cursors never skip an earlier-allocated, late-committing row.
+pub const SYNC_CLOCK_LOCK_KEY: i64 = 7_379_686_353_657_101;
+
 /// Add sync infrastructure columns and trigger to an entity table.
 ///
 /// Call this in an entity migration's `up()` method after creating the table.
@@ -8,6 +12,8 @@ use sea_orm::ConnectionTrait;
 /// - `deleted_at TIMESTAMP NULL` — set by `app.soft_delete()` for tombstones
 /// - An index on `sync_seq` for efficient delta queries
 /// - A `BEFORE INSERT OR UPDATE OR DELETE` trigger that:
+///   - Acquires a transaction-scoped advisory lock (`pg_advisory_xact_lock`) so
+///     `sync_seq` allocation order matches transaction commit visibility order
 ///   - Assigns `NEW.sync_seq = nextval('erno_sync_clock')`
 ///   - Writes a row to `sync_push_queue` (the queue table's own AFTER INSERT trigger fires NOTIFY)
 ///
@@ -52,6 +58,7 @@ pub async fn add_sync_columns(
         RETURNS trigger AS $$
         DECLARE seq BIGINT;
         BEGIN
+            PERFORM pg_advisory_xact_lock({SYNC_CLOCK_LOCK_KEY});
             seq := nextval('erno_sync_clock');
             IF TG_OP = 'DELETE' THEN
                 INSERT INTO sync_push_queue (entity_type, entity_id, sync_seq, operation, snapshot)

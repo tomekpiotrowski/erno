@@ -1,10 +1,14 @@
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
 use sqlx::Row;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::time::sleep;
 use tracing::warn;
 
 use crate::{config::MetricsConfig, metrics::collector::CollectorRegistry};
+
+static SEEN_JOB_QUEUE_KEYS: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
 
 pub async fn db_stats_task(
     db: DatabaseConnection,
@@ -76,15 +80,32 @@ pub async fn collect_job_queue_stats(db: &DatabaseConnection) {
         .await;
     match rows {
         Ok(rows) => {
+            let mut active = HashSet::new();
             for r in rows {
                 let job_type: String = r.try_get("", "type").unwrap_or_default();
                 let status: String = r.try_get("", "status").unwrap_or_default();
                 let n: i64 = r.try_get("", "n").unwrap_or(0);
+                active.insert((job_type.clone(), status.clone()));
                 metrics::gauge!("jobs_pending_count",
                     "job_type" => job_type,
                     "status" => status,
                 )
                 .set(n as f64);
+            }
+            // Zero out any previously reported (job_type, status) pairs that
+            // have since drained, so gauges never stay stuck above zero.
+            let seen_lock = SEEN_JOB_QUEUE_KEYS.get_or_init(|| Mutex::new(HashSet::new()));
+            if let Ok(mut seen) = seen_lock.lock() {
+                for (job_type, status) in seen.iter() {
+                    if !active.contains(&(job_type.clone(), status.clone())) {
+                        metrics::gauge!("jobs_pending_count",
+                            "job_type" => job_type.clone(),
+                            "status" => status.clone(),
+                        )
+                        .set(0.0);
+                    }
+                }
+                seen.extend(active);
             }
         }
         Err(e) => warn!("Failed to collect job queue stats: {e}"),
@@ -127,7 +148,7 @@ pub async fn collect_user_gauges(db: &DatabaseConnection) {
                 Some("stripe") => {
                     paid += n as f64;
                     if let Some(plan) = plan {
-                        metrics::gauge!("erno_users_paid", "plan" => plan).set(n as f64);
+                        metrics::gauge!("erno_users_paid_by_plan", "plan" => plan).set(n as f64);
                     }
                 }
                 Some("trial") => trial += n as f64,

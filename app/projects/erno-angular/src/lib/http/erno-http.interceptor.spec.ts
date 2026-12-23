@@ -47,11 +47,24 @@ describe('ErnoHttpInterceptor', () => {
     );
   });
 
-  it('leaves requests to other hosts alone', () => {
+  it('leaves requests to other hosts and prefix-spoofed origins alone', () => {
     client.get('http://elsewhere/thing').subscribe();
     expect(http.expectOne('http://elsewhere/thing').request.headers.has('Authorization')).toBe(
       false,
     );
+
+    client.get('http://api.evil.com/api/projects').subscribe();
+    expect(
+      http.expectOne('http://api.evil.com/api/projects').request.headers.has('Authorization'),
+    ).toBe(false);
+  });
+
+  it('does not overwrite the ingest bearer token on /api/otlp/v1/logs', () => {
+    const otlpUrl = 'http://api/api/otlp/v1/logs';
+    client.post(otlpUrl, {}, { headers: { Authorization: 'Bearer ingest-key' } }).subscribe();
+    const req = http.expectOne(otlpUrl);
+    expect(req.request.headers.get('Authorization')).toBe('Bearer ingest-key');
+    req.flush({});
   });
 
   it('settles into signed-out instead of looping when the refresh token is dead', () => {
@@ -171,6 +184,32 @@ describe('ernoHttpInterceptor guest session', () => {
     const req = http.expectOne('http://api/api/auth/register');
     expect(req.request.headers.has('Authorization')).toBe(false);
     req.flush(null);
+    http.verify();
+  });
+
+  it('re-throws the original 401 HttpErrorResponse without logging out when anonymous', () => {
+    sessionStorage.clear();
+    localStorage.clear();
+
+    TestBed.configureTestingModule({
+      providers: [
+        provideHttpClient(withInterceptors([ernoHttpInterceptor])),
+        provideHttpClientTesting(),
+        { provide: ERNO_CONFIG, useValue: { baseUrl: 'http://api', wsUrl: 'ws://api/ws' } },
+        { provide: ErnoDatabaseService, useValue: { clear: vi.fn().mockResolvedValue(undefined) } },
+        ErnoAuthService,
+      ],
+    });
+
+    const client = TestBed.inject(HttpClient);
+    const http = TestBed.inject(HttpTestingController);
+    let caught: unknown = null;
+    client.get(PROJECTS_URL).subscribe({ error: err => (caught = err) });
+
+    http.expectOne(PROJECTS_URL).flush('unauthorized', { status: 401, statusText: 'Unauthorized' });
+    http.expectNone(LOGOUT_URL);
+    http.expectNone(REFRESH_URL);
+    expect((caught as { status?: number })?.status).toBe(401);
     http.verify();
   });
 });

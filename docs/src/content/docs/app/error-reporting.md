@@ -9,7 +9,7 @@ sidebar:
 
 `provideErno` can install a global `ErrorHandler` that reports uncaught
 exceptions, unhandled promise rejections and `window` errors to a
-[monitoring collector](/monitoring/error-reporting/).
+monitoring collector.
 
 ## Enabling it
 
@@ -38,7 +38,7 @@ anywhere by accident, and the `ErrorHandler` is a pass-through that only logs.
 
 The key ships inside your JavaScript bundle and is therefore **public**. That
 is unavoidable for browser reporting and is accounted for in the collector's
-design — see [the auth section](/monitoring/error-reporting/#authentication).
+design.
 
 ## Options
 

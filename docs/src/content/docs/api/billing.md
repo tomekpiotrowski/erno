@@ -89,10 +89,6 @@ fn router(app: App) -> Router {
 
 The webhook endpoint validates the `Stripe-Signature` header using `stripe.webhook_secret`. The admin gift endpoint requires the `stripe.admin_token` bearer token.
 
-## Admin gifting
-
-Subscriptions can also be gifted from the [admin app](../console) (`POST /admin/api/users/{id}/gift`).
-
 ## Configuration
 
 ```toml

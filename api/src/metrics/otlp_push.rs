@@ -272,7 +272,9 @@ pub fn delta(previous: &Snapshot, current: &Snapshot) -> DeltaBatch {
             } else {
                 base.cumulative.get(i - 1).copied().unwrap_or(0)
             };
-            let this = (cum - last_cum).saturating_sub(base_cum - base_last);
+            let this = cum
+                .saturating_sub(last_cum)
+                .saturating_sub(base_cum.saturating_sub(base_last));
             per_bucket.push(this);
             last_cum = cum;
         }
@@ -394,9 +396,23 @@ pub async fn push_loop(
     let Some(endpoint) = config.metrics_target() else {
         return;
     };
-    let url = format!("{}/v1/metrics", endpoint.trim_end_matches('/'));
+    let trimmed = endpoint.trim_end_matches('/');
+    let url = if trimmed.ends_with("/v1/metrics") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1/metrics")
+    };
     let interval = Duration::from_secs(config.metrics_interval_seconds.max(1));
-    let client = reqwest::Client::new();
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => {
+            tracing::warn!("otlp metrics push: failed to build HTTP client: {e}");
+            return;
+        }
+    };
     let service_name = if config.service_name.trim().is_empty() {
         "erno".to_string()
     } else {
@@ -410,8 +426,8 @@ pub async fn push_loop(
         ticker.tick().await;
         let current = parse_exposition(&handle.render());
         let batch = delta(&previous, &current);
-        previous = current;
         if batch.counters.is_empty() && batch.gauges.is_empty() && batch.histograms.is_empty() {
+            previous = current;
             continue;
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -426,8 +442,12 @@ pub async fn push_loop(
         if !config.token.trim().is_empty() {
             request = request.bearer_auth(config.token.trim());
         }
+        // Only advance the baseline once the collector acknowledges the batch
+        // so transient collector outages delay rather than lose counter deltas.
         match request.send().await {
-            Ok(response) if response.status().is_success() => {}
+            Ok(response) if response.status().is_success() => {
+                previous = current;
+            }
             Ok(response) => {
                 tracing::warn!(
                     "otlp metrics push: collector answered {}",

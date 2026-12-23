@@ -40,13 +40,12 @@ remain under the project's control.
 | [`erno setup`](#setup) | Configure `~/.erno/config.toml` (PostgreSQL admin credentials) |
 | [`erno doctor`](#doctor) | Verify that your environment is ready to develop Erno apps |
 | [`erno new <name>`](#new) | Scaffold a new full-stack Erno project |
-| [`erno dev`](#dev) | Start the API, app, www, and admin SPA |
+| [`erno dev`](#dev) | Start the API, app, and www servers |
 | [`erno build`](#build) | Build every package, in dependency order |
 | [`erno lint`](#lint) | Format-check, lint, and typecheck every package |
 | [`erno test`](#test) | Run each package's tests, then e2e |
 | [`erno clean`](#clean) | Reset local build artifacts and databases |
 | [`erno upgrade`](/cli/upgrade/) | Inventory and update Erno-managed packages |
-| [`erno deploy`](/cli/deploy/) | Scaffold Docker/deploy files and install releases |
 
 `build`, `lint`, and `test` read one manifest — [`erno.toml`](#the-package-manifest) in the project root. `erno dev` reads the same file for optional `[[package.dev]]` children.
 
@@ -116,7 +115,7 @@ erno dev --all
 
 Starts the project’s dev servers (`api/` + `app/`, plus `www/` when present). Walks up from the current directory looking for `api/Cargo.toml`, so you can run it from `api/`, `app/`, or any subdirectory. Child tools are told to keep colour even though their stdout is piped — and told to drop it when you pass `--no-color`.
 
-On an interactive colour TTY, `erno dev` opens a dashboard instead of the pinned banner. It shows child output, the WIRE pane built from it, and `/dev/emails`, `/dev/jobs` and `/dev/migrations` from the API. Traces, metrics and stored logs belong to the [monitoring console](/monitoring/), which reads them from the collector's own stores. `--no-ui`, `--verbose`, `--quiet`, `--no-color`, `ERNO_STICKY=0`, a pipe, and terminals smaller than 80×24 keep the banner. `q`, Esc, and Ctrl+C quit and stop the children. A hard kill (`kill -9`) can leave the terminal in the alternate screen; `reset` recovers.
+On an interactive colour TTY, `erno dev` opens a terminal dashboard. It shows child output and `/dev/emails`, `/dev/jobs`, and `/dev/migrations` from the API. `--no-ui`, `--verbose`, `--quiet`, `--no-color`, a pipe, and terminals smaller than 80×24 print a plain scrolling banner and transition rows. `q`, Esc, and Ctrl+C quit and stop the children. A hard kill (`kill -9`) can leave the terminal in the alternate screen; `reset` recovers.
 
 | Key | Action |
 |-----|--------|
@@ -129,7 +128,6 @@ On an interactive colour TTY, `erno dev` opens a dashboard instead of the pinned
 | `m` / `M` | Apply / revert one migration |
 | `e` | Open `$EDITOR` at a panic `file:line` |
 | `E` / `J` / `Tab` | Mail / jobs / cycle lens |
-| `w` | Toggle wire window 30s ↔ 5m |
 | `q` / Esc / Ctrl+C | Quit |
 
 By default only errors and ready events are printed; the full multiplex is written to `.erno/dev.log`. Pass the global `--verbose` (or `-v`) to stream every child line, prefixed by service (`[api]`, `[app]`, `[www]`). The `.erno/dev.log` copy is always uncoloured, so it greps cleanly.
@@ -184,7 +182,7 @@ Child output is filtered down to what the banner cannot tell you: errors and any
 
 The API's own developer surfaces are not listed — they are always at `/dev/emails` and `/dev/jobs` on the API's origin. Newly captured mock emails are printed as `[mail] subject → to`. In an interactive terminal the banner is pinned to the bottom of the screen and updated in place as services come up, with log output scrolling above it; on Ctrl+C the last copy is left in the scrollback. When output is piped, under `--no-color`, `--quiet`, or `--verbose`, on a terminal too small to hold the banner, or with `ERNO_STICKY=0`, it is printed once instead and each later state change (`starting` → `ready`) is reported as a single row naming the service. If one process exits, it is restarted (with backoff) without taking the others down. The API is rebuilt automatically when `api/` source files change (no `cargo-watch` needed). Ctrl+C sends SIGTERM, then SIGKILL after two seconds.
 
-`erno dev` starts no telemetry backends. Prometheus, Tempo and Loki are the collector's, and are declared as its components in the [erno-monitoring](/monitoring/) repository — an application should not carry the thing that watches it. A generated app exports nothing in development: `[tracing.otel]` is empty, so there is no exporter retrying a port nothing is listening on. Point it at a collector you are running if you want its traces there.
+`erno dev` starts no telemetry backends. Telemetry backends live in the separate `erno-monitoring` repository — an application should not carry the thing that watches it. A generated app exports nothing in development: `[tracing.otel]` is empty, so there is no exporter retrying a port nothing is listening on. Point it at a collector you are running if you want its traces there.
 
 Before spawning anything, `erno dev` checks that PostgreSQL is running (when the API is selected), that every `[[package.dev]]` service's `requires` binary is on `PATH`, and that each selected service’s port is free — including any extra `ports` a service declares beyond the one in its `url`. If a port is held by a leftover `cargo`/`node`/`erno` process, it offers to kill it.
 
@@ -453,9 +451,6 @@ Scaffolds a new full-stack project under `./<name>/`:
 │       └── app/
 │           ├── auth/           # login, register, forgot/reset password, verify email
 │           └── home/           # authenticated home page
-├── admin/                      # Operator console (admin.example.com)
-│   ├── package.json
-│   └── src/
 └── www/                        # Astro static marketing site (SEO landing page)
     ├── package.json
     ├── astro.config.mjs
@@ -464,7 +459,7 @@ Scaffolds a new full-stack project under `./<name>/`:
 
 Also creates the `<name>_development` and `<name>_test` PostgreSQL databases using the admin credentials from `~/.erno/config.toml`.
 
-`.github/workflows/ci.yml` is **test CI**: format, clippy, API tests, app lint/build, www build, admin build/test, and Playwright e2e. Image publishing is a separate workflow written later by [`erno deploy init`](/cli/deploy/).
+`.github/workflows/ci.yml` is **test CI**: format, clippy, API tests, app lint/build, www build, and Playwright e2e.
 
 ### Local URLs
 
@@ -472,7 +467,6 @@ Also creates the `<name>_development` and `<name>_test` PostgreSQL databases usi
 |---------|-----|----------------------------|
 | Marketing (`www/`) | http://localhost:4321 | `example.com` |
 | Product app (`app/`) | http://localhost:4200 | `app.example.com` |
-| Operator console (`admin/`) | http://localhost:4300 | `admin.example.com` |
 | API (`api/`) | http://localhost:3000 | `api.example.com` |
 
 After scaffolding, `erno new` asks whether to start `erno dev` (default yes on a TTY). `--dev` starts without asking; `--no-dev` skips. Non-interactive runs do not start servers. Landing page CTAs point at the app origin (`PUBLIC_APP_URL`, default `http://localhost:4200`).

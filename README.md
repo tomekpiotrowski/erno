@@ -38,16 +38,15 @@ cd my_app
 erno dev
 ```
 
-That writes `api/`, `app/`, `www/`, and `admin/`, creates `my_app_development` and `my_app_test`, and starts the dev servers. A verified demo user (`dev@example.com` / `password`) is seeded on first run. `erno new` can start `erno dev` itself — it asks on a TTY; `--dev` / `--no-dev` skip the prompt.
+That writes `api/`, `app/`, and `www/`, creates `my_app_development` and `my_app_test`, and starts the dev servers. A verified demo user (`dev@example.com` / `password`) is seeded on first run. `erno new` can start `erno dev` itself — it asks on a TTY; `--dev` / `--no-dev` skip the prompt.
 
 | Surface | URL |
 |---|---|
 | Marketing | http://localhost:4321 |
 | Product app | http://localhost:4200 |
-| Operator console | http://localhost:4300 |
 | API | http://localhost:3000 |
 
-The operator console logs in with password `admin`. To point the new project at this checkout instead of git:
+To point the new project at this checkout instead of git:
 
 ```sh
 erno new my_app --erno-path /path/to/erno
@@ -67,7 +66,7 @@ Docs: [getting started](docs/src/content/docs/getting-started.md) and the [CLI o
 | Billing | Stripe subscriptions, trials, gifts |
 | Storage | Local disk or S3 |
 | Sharing | Secret links and grants, wired into sync |
-| Ops | Admin SPA, Prometheus `/metrics`, a monitoring stack that deploys separately |
+| Ops | Prometheus `/metrics`, OpenTelemetry export, and error reporting |
 
 The API is the `erno` crate. The client is `erno-angular`, consumed by an Ionic app for web and mobile. `www/` is a static Astro site for SEO; it does not talk to the API. CTAs send people to the product app.
 
@@ -107,7 +106,6 @@ Product routes go on that `router`. Syncable entities are `.with_sync::<E>()` on
 | `erno test` / `build` / `lint` | Drive every package from `erno.toml` |
 | `erno clean` | Reset local build artifacts and databases |
 | `erno upgrade` | Update Erno-managed packages |
-| `erno deploy` | Docker + Kubernetes install (no Helm) |
 
 `erno test` creates the test database if needed, runs the API request specs and the app unit tests, then Playwright (`e2e/`).
 
@@ -118,14 +116,13 @@ Product routes go on that `router`. Syncable entities are `.with_sync::<E>()` on
 | `api/` | Rust library crate (`erno`) |
 | `app/` | Angular library (`erno-angular`) |
 | `cli/` | `erno` binary |
-| `admin/` | Operator SPA |
 | `error-reporting-types/` | The error-reporting contract this repo shares with the collector |
 | `docs/` | Astro documentation site |
 
-`api/`, `cli/`, and `error-reporting-types/` are one Cargo workspace. `app/`, `admin/`, and `docs/` are Bun projects. From the repo root:
+`api/`, `cli/`, and `error-reporting-types/` are one Cargo workspace. `app/` and `docs/` are Bun projects. From the repo root:
 
 ```sh
-./build.sh              # api, cli, app, admin, docs
+./build.sh              # api, cli, app, docs
 ./build.sh api cli      # a subset
 ./build.sh test         # Rust suites (need PostgreSQL)
 ./build.sh check        # fmt + clippy -D warnings

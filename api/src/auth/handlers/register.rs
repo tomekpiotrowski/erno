@@ -14,7 +14,7 @@ use crate::{
         },
         send_verification_email_job::{SendVerificationEmailArgs, SendVerificationEmailJob},
     },
-    password::hash_password,
+    password::hash_password_async,
     token::generate_secure_token,
 };
 
@@ -48,7 +48,8 @@ where
             .into_response();
     }
 
-    let password_hash = match hash_password(&body.password) {
+    let email = body.email.trim().to_lowercase();
+    let password_hash = match hash_password_async(body.password).await {
         Ok(h) => h,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
@@ -62,7 +63,7 @@ where
         }),
     );
     if let Ok(Some(existing)) = user::Entity::find()
-        .filter(user::Column::Email.eq(&body.email))
+        .filter(user::Column::Email.eq(&email))
         .one(&app.db)
         .await
     {
@@ -88,7 +89,7 @@ where
     }
 
     let new_user = user::ActiveModel {
-        email: Set(body.email.clone()),
+        email: Set(email),
         password_hash: Set(Some(password_hash)),
         ..Default::default()
     };
@@ -105,13 +106,7 @@ where
         }
     };
 
-    crate::admin_events::emit_ok(
-        &app.db,
-        crate::admin_events::USER_REGISTERED,
-        Some(created_user.id),
-        crate::admin_events::empty_payload(),
-    )
-    .await;
+    crate::metrics::business::record_user_registered();
 
     let raw_token = generate_secure_token(64);
     let args = SendVerificationEmailArgs {
@@ -171,14 +166,6 @@ mod tests {
 
         assert_eq!(response.status_code(), 201);
         assert_eq!(t.enqueued_jobs_of_type("send_verification_email").len(), 1);
-
-        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-        let events = crate::database::models::admin_event::Entity::find()
-            .filter(crate::database::models::admin_event::Column::Name.eq("user.registered"))
-            .all(&t.db)
-            .await
-            .unwrap();
-        assert_eq!(events.len(), 1);
     }
 
     #[tokio::test]

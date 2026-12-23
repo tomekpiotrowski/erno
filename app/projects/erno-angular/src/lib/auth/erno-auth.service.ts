@@ -1,8 +1,8 @@
 import { Inject, Injectable } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
-import { BehaviorSubject, Observable, from } from 'rxjs';
-import { finalize, shareReplay, switchMap, tap } from 'rxjs/operators';
+import { BehaviorSubject, Observable, from, throwError } from 'rxjs';
+import { catchError, finalize, shareReplay, switchMap, tap } from 'rxjs/operators';
 import { ERNO_CONFIG, ErnoConfig } from '../erno.config';
 import { ErnoDatabaseService } from '../sync/erno-database.service';
 
@@ -120,11 +120,17 @@ export class ErnoAuthService {
 
   logout(): Observable<void> {
     return this.http.post<void>(`${this.config.baseUrl}/api/auth/logout`, { refresh_token: this.refreshToken }).pipe(
-      // The local session goes either way. `/logout` needs a live access token,
-      // so the logout that follows a failed refresh is answered with a 401 —
-      // and leaving the dead tokens in storage would have every later request
-      // reach for a refresh that cannot succeed.
-      tap({ next: () => this.clearSession(), error: () => this.clearSession() }),
+      // Clear tokens synchronously so nothing reaches for a refresh again, then
+      // await wiping IndexedDB before completing/erroring so a subsequent login
+      // on the same browser cannot race with an in-flight wipe.
+      catchError(err => {
+        this.clearSession();
+        return from(this.wipeLocalData()).pipe(switchMap(() => throwError(() => err)));
+      }),
+      switchMap(() => {
+        this.clearSession();
+        return from(this.wipeLocalData());
+      }),
     );
   }
 
@@ -186,8 +192,8 @@ export class ErnoAuthService {
     return this.http.post<void>(`${this.config.baseUrl}/api/auth/password-reset/request`, { email });
   }
 
-  confirmPasswordReset(token: string, password: string): Observable<LoginResponse> {
-    return this.http.post<LoginResponse>(`${this.config.baseUrl}/api/auth/password-reset/confirm`, { token, password }).pipe(
+  confirmPasswordReset(token: string, newPassword: string): Observable<LoginResponse> {
+    return this.http.post<LoginResponse>(`${this.config.baseUrl}/api/auth/password-reset/confirm`, { token, new_password: newPassword }).pipe(
       tap(res => this.storeSession(res)),
     );
   }
@@ -271,9 +277,9 @@ export class ErnoAuthService {
             this.clearSession();
           } else if (this._authState.value === 'restoring') {
             // A network error, a 404 from the boot server, a 5xx: the API is
-            // down, not the session. Let the app in — the interceptor refreshes
-            // again on the next call that needs a token.
-            this._authState.next('authenticated');
+            // down, not the session. Keep the stored refresh token intact, but
+            // only claim `authenticated` when we actually have a user profile.
+            this._authState.next(this._currentUser.value ? 'authenticated' : 'anonymous');
           }
         },
       });

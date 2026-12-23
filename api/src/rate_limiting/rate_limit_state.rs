@@ -63,8 +63,25 @@ pub struct RateLimitConfig {
     pub backoff_multiplier: f64,
 
     /// Per-action rate limit overrides. Keys are action names (e.g. `"user_create"`).
-    #[serde(default)]
+    /// Merged on top of `RateLimitConfig::default_actions` during deserialization
+    /// so built-in auth protections stay active unless explicitly overridden.
+    #[serde(
+        default = "RateLimitConfig::default_actions",
+        deserialize_with = "deserialize_actions_with_defaults"
+    )]
     pub actions: HashMap<String, ActionRateLimit>,
+}
+
+fn deserialize_actions_with_defaults<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, ActionRateLimit>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let overrides = HashMap::<String, ActionRateLimit>::deserialize(deserializer)?;
+    let mut actions = RateLimitConfig::default_actions();
+    actions.extend(overrides);
+    Ok(actions)
 }
 
 fn default_enabled() -> bool {
@@ -101,7 +118,6 @@ impl RateLimitConfig {
     ///
     /// These match the action names emitted by the route-tagging middleware in
     /// `router.rs`. Any action not listed here falls back to the default tier.
-    /// `otlp_auth` is tagged but exempt in the middleware (single console-pod IP).
     fn default_actions() -> HashMap<String, ActionRateLimit> {
         let mut actions = HashMap::new();
 
@@ -246,94 +262,6 @@ impl RateLimitConfig {
                     RateLimitTier {
                         window_secs: 3600,
                         max_requests: 10,
-                    },
-                ],
-            },
-        );
-
-        // Strict: admin Basic auth verifies a password hash; limit online guessing.
-        actions.insert(
-            "admin".to_string(),
-            ActionRateLimit {
-                tiers: vec![
-                    RateLimitTier {
-                        window_secs: 5,
-                        max_requests: 10,
-                    },
-                    RateLimitTier {
-                        window_secs: 60,
-                        max_requests: 30,
-                    },
-                    RateLimitTier {
-                        window_secs: 3600,
-                        max_requests: 200,
-                    },
-                ],
-            },
-        );
-
-        // Error ingest. The three actions form a deliberate hierarchy: the
-        // path-based ceiling must be at least the sum of the identity tiers, or
-        // it silently masks them.
-        //
-        // The browser tier is loose on purpose. A corporate NAT or a campus puts
-        // hundreds of real users behind one IPv4, so a tight limit here would
-        // blackhole a whole office's crash reports rather than stop an abuser.
-        actions.insert(
-            "error_ingest".to_string(),
-            ActionRateLimit {
-                tiers: vec![
-                    RateLimitTier {
-                        window_secs: 10,
-                        max_requests: 300,
-                    },
-                    RateLimitTier {
-                        window_secs: 60,
-                        max_requests: 1500,
-                    },
-                    RateLimitTier {
-                        window_secs: 3600,
-                        max_requests: 15000,
-                    },
-                ],
-            },
-        );
-
-        actions.insert(
-            "error_ingest_server".to_string(),
-            ActionRateLimit {
-                tiers: vec![
-                    RateLimitTier {
-                        window_secs: 10,
-                        max_requests: 100,
-                    },
-                    RateLimitTier {
-                        window_secs: 60,
-                        max_requests: 600,
-                    },
-                    RateLimitTier {
-                        window_secs: 3600,
-                        max_requests: 10000,
-                    },
-                ],
-            },
-        );
-
-        actions.insert(
-            "error_ingest_browser".to_string(),
-            ActionRateLimit {
-                tiers: vec![
-                    RateLimitTier {
-                        window_secs: 10,
-                        max_requests: 10,
-                    },
-                    RateLimitTier {
-                        window_secs: 60,
-                        max_requests: 30,
-                    },
-                    RateLimitTier {
-                        window_secs: 3600,
-                        max_requests: 200,
                     },
                 ],
             },
@@ -488,18 +416,6 @@ mod tests {
                 max_requests,
             }],
         }
-    }
-
-    #[test]
-    fn error_ingest_defaults_are_five_times_the_original_ceiling() {
-        let actions = RateLimitConfig::default_actions();
-        let ingest = actions.get("error_ingest").expect("error_ingest");
-        let tiers: Vec<(u64, u32)> = ingest
-            .tiers
-            .iter()
-            .map(|t| (t.window_secs, t.max_requests))
-            .collect();
-        assert_eq!(tiers, vec![(10, 300), (60, 1500), (3600, 15000)]);
     }
 
     #[tokio::test]

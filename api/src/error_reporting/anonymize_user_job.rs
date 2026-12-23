@@ -60,7 +60,10 @@ impl<ExtraConfig: Clone + Send + Sync + 'static> Job<ExtraConfig>
 
         let response = client
             .delete(config.user_events_endpoint(args.user_id))
-            .header("X-Erno-Ingest-Key", &config.ingest_token)
+            .header(
+                crate::error_reporting::INGEST_KEY_HEADER,
+                &config.ingest_token,
+            )
             .send()
             .await
             .map_err(|e| JobError::TryAgainLater(format!("could not reach the collector: {e}")))?;

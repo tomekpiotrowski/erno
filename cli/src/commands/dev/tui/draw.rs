@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-use super::state::{log_window, LensMode, ServiceRow, TuiState};
+use super::state::{log_window, LensMode, TuiState};
 
 const ACCENT: Color = Color::Rgb(145, 132, 217);
 const DIM: Color = Color::Rgb(117, 121, 140);
@@ -12,26 +12,16 @@ const OK: Color = Color::Rgb(94, 184, 158);
 const WARN: Color = Color::Rgb(201, 168, 92);
 const ERR: Color = Color::Rgb(196, 92, 78);
 
-/// The wire is a footer strip of request lanes. It does not need the wide
-/// three-column layout — only enough rows, which the TUI already requires.
-fn show_wire(area: Rect) -> bool {
-    area.height >= 24
-}
-
-fn split_layout(area: Rect) -> (Rect, Rect, Option<Rect>, Rect) {
-    let wire = show_wire(area);
-    let mut vert = vec![Constraint::Length(3), Constraint::Min(8)];
-    if wire {
-        vert.push(Constraint::Length(8));
-    }
-    vert.push(Constraint::Length(2));
+fn split_layout(area: Rect) -> (Rect, Rect, Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints(vert)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(8),
+            Constraint::Length(2),
+        ])
         .split(area);
-    let wire_rect = if wire { Some(chunks[2]) } else { None };
-    let footer = chunks[chunks.len() - 1];
-    (chunks[0], chunks[1], wire_rect, footer)
+    (chunks[0], chunks[1], chunks[2])
 }
 
 /// Inner rows of the LOG pane for `area`. Kept in lockstep with `render`.
@@ -48,7 +38,7 @@ pub fn log_inner_height(width: u16, height: u16) -> usize {
 pub fn render(frame: &mut Frame, state: &TuiState) {
     frame.render_widget(Clear, frame.area());
     let area = frame.area();
-    let (header, body, wire, footer) = split_layout(area);
+    let (header, body, footer) = split_layout(area);
     render_header(frame, header, state);
 
     let wide = area.width >= 152;
@@ -76,9 +66,6 @@ pub fn render(frame: &mut Frame, state: &TuiState) {
         render_log(frame, body, state);
     }
 
-    if let Some(wire) = wire {
-        render_wire(frame, wire, state);
-    }
     render_footer(frame, footer, state, wide);
 }
 
@@ -121,12 +108,7 @@ fn render_services(frame: &mut Frame, area: Rect, state: &TuiState) {
             "migrating" => ("◐", WARN),
             _ => ("◌", WARN),
         };
-        let port = svc
-            .url
-            .rsplit(':')
-            .next()
-            .map(|p| format!(":{p}"))
-            .unwrap_or_default();
+        let port = service_port(&svc.url);
         lines.push(Line::from(vec![
             Span::styled(format!("{dot} "), Style::default().fg(color)),
             Span::styled(format!("{} {}", svc.num, svc.name), style),
@@ -360,40 +342,15 @@ fn jobs_lens(state: &TuiState) -> (String, Vec<Line<'static>>) {
     (format!("LENS  jobs ({})", state.jobs.len()), lines)
 }
 
-fn render_wire(frame: &mut Frame, area: Rect, state: &TuiState) {
-    let win = if state.wide_wire { "5m" } else { "30s" };
-    let mut lines = vec![Line::from(Span::styled(
-        format!("WIRE  · {win}  ▪ request  ◆ reload  ✗ error"),
-        Style::default().fg(DIM),
-    ))];
-    let width = area.width.saturating_sub(10) as usize;
-    for svc in &state.services {
-        let lane = wire_lane(svc, state, width);
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{:<6}", truncate(&svc.name, 6)),
-                Style::default().fg(DIM),
-            ),
-            Span::styled(lane, Style::default().fg(ACCENT)),
-        ]));
-    }
-    frame.render_widget(Paragraph::new(lines), area);
-}
-
-fn wire_lane(svc: &ServiceRow, state: &TuiState, width: usize) -> String {
-    let mut cells = vec!['·'; width.max(1)];
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
-    let window = if state.wide_wire { 300.0 } else { 30.0 };
-    mark_wire_ticks(&mut cells, state.ticks(&svc.name), now, window);
-    cells.into_iter().collect()
+fn service_port(url: &str) -> String {
+    crate::commands::dev::ports::port_from_url(Some(url))
+        .map(|p| format!(":{p}"))
+        .unwrap_or_default()
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState, wide: bool) {
     let keys = if wide {
-        "1-9 focus  0 all  ↑↓ log  c copy  r restart  o open  m/M migrate  p pause  w wire  q quit"
+        "1-9 focus  0 all  ↑↓ log  c copy  r restart  o open  m/M migrate  p pause  q quit"
     } else {
         "1-9  r  o  m  q"
     };
@@ -415,40 +372,6 @@ fn fact_owned(k: &str, v: String) -> Line<'static> {
     ])
 }
 
-fn mark_wire_ticks(cells: &mut [char], ticks: &[super::state::WireTick], now: f64, window: f64) {
-    if cells.is_empty() || window <= 0.0 {
-        return;
-    }
-    let last = cells.len() - 1;
-    for tick in ticks {
-        let age = now - tick.at;
-        if age < 0.0 || age > window {
-            continue;
-        }
-        let x = ((1.0 - age / window) * last as f64).round() as usize;
-        if x > last {
-            continue;
-        }
-        let mark = if tick.error {
-            '✗'
-        } else if tick.reload {
-            '◆'
-        } else {
-            '▪'
-        };
-        if cells[x] == '·' || mark == '✗' || (mark == '◆' && cells[x] == '▪') {
-            cells[x] = mark;
-        }
-    }
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        return s.to_string();
-    }
-    s.chars().take(n.saturating_sub(1)).collect::<String>() + "…"
-}
-
 #[cfg(test)]
 mod tests {
     use ratatui::backend::TestBackend;
@@ -457,7 +380,6 @@ mod tests {
     use super::*;
     use crate::commands::dev::banner::DevUrls;
     use crate::commands::dev::log::LogLine;
-    use crate::commands::dev::tui::state::WireTick;
 
     fn buffer_text(backend: &TestBackend) -> String {
         let buf = backend.buffer();
@@ -493,7 +415,6 @@ mod tests {
             text.contains("bun run dev") || text.contains("cargo run"),
             "{text}"
         );
-        assert!(text.contains("WIRE"), "{text}");
         assert!(text.contains("MIGRATIONS"), "{text}");
         assert!(text.contains("c copy"), "{text}");
     }
@@ -554,69 +475,12 @@ mod tests {
     }
 
     #[test]
-    fn wire_is_drawn_on_a_standard_tty() {
-        let urls = DevUrls::defaults(true, true, true);
-        let state = TuiState::new("teryon", &urls);
-        let backend = TestBackend::new(100, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| render(f, &state)).unwrap();
-        let text = buffer_text(terminal.backend());
-        assert!(text.contains("WIRE"), "wire missing on 100×24:\n{text}");
-        assert!(text.contains("30s"), "{text}");
-        assert!(text.contains('·') || text.contains("·"), "{text}");
-    }
-
-    #[test]
-    fn api_wire_ticks_mark_the_lane() {
-        let urls = DevUrls::defaults(true, true, true);
-        let mut state = TuiState::new("teryon", &urls);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64();
-        state
-            .wire_ticks
-            .entry("api".into())
-            .or_default()
-            .push(WireTick {
-                at: now,
-                error: false,
-                reload: false,
-            });
-        let backend = TestBackend::new(160, 40);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| render(f, &state)).unwrap();
-        let text = buffer_text(terminal.backend());
-        assert!(
-            text.contains('▪'),
-            "api log tick should mark the wire:\n{text}"
+    fn service_port_handles_urls_with_paths_and_without_ports() {
+        assert_eq!(
+            service_port("http://localhost:8765/tools/solve_studio/"),
+            ":8765"
         );
-    }
-
-    #[test]
-    fn www_access_ticks_mark_the_lane() {
-        let urls = DevUrls::defaults(true, true, true);
-        let mut state = TuiState::new("teryon", &urls);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64();
-        state
-            .wire_ticks
-            .entry("www".into())
-            .or_default()
-            .push(WireTick {
-                at: now,
-                error: false,
-                reload: false,
-            });
-        let backend = TestBackend::new(160, 40);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| render(f, &state)).unwrap();
-        let text = buffer_text(terminal.backend());
-        assert!(
-            text.contains('▪'),
-            "www access log should mark the wire:\n{text}"
-        );
+        assert_eq!(service_port("http://localhost:3000"), ":3000");
+        assert_eq!(service_port("https://example.com/tools/"), "");
     }
 }
