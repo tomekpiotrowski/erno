@@ -134,10 +134,7 @@ impl TuiState {
                         return false;
                     }
                 }
-                if self.failures_only && !is_error_line(&line.line) {
-                    return false;
-                }
-                true
+                !self.failures_only || is_error_line(&line.line)
             })
             .collect()
     }
