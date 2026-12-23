@@ -1,4 +1,4 @@
-use chrono::NaiveDateTime;
+use chrono::{DateTime, Utc};
 use sea_orm::entity::prelude::*;
 
 use super::user_token_type::UserTokenType;
@@ -11,8 +11,8 @@ pub struct Model {
     pub user_id: Uuid,
     pub token_type: UserTokenType,
     pub token_hash: String,
-    pub expires_at: NaiveDateTime,
-    pub created_at: NaiveDateTime,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

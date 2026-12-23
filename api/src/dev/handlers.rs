@@ -6,7 +6,7 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use chrono::NaiveDateTime;
+use chrono::{DateTime, Utc};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 use serde::Serialize;
 use uuid::Uuid;
@@ -22,8 +22,8 @@ pub struct DevJobExecutionDto {
     pub result: String,
     pub execution_time_ms: i64,
     pub failure_reason: Option<String>,
-    pub started_at: NaiveDateTime,
-    pub finished_at: NaiveDateTime,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Serialize)]
@@ -34,9 +34,9 @@ pub struct DevJobDto {
     pub arguments: serde_json::Value,
     pub status: String,
     pub retry_count: i32,
-    pub next_execution_at: Option<NaiveDateTime>,
-    pub created_at: NaiveDateTime,
-    pub updated_at: NaiveDateTime,
+    pub next_execution_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
     pub executions: Vec<DevJobExecutionDto>,
 }
 

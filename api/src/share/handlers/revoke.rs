@@ -37,7 +37,7 @@ where
     }
 
     let mut active = share.into_active_model();
-    active.revoked_at = Set(Some(Utc::now().naive_utc()));
+    active.revoked_at = Set(Some(Utc::now()));
     if let Err(e) = active.update(&app.db).await {
         tracing::error!("Failed to revoke share {}: {:?}", share_id, e);
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -85,7 +85,7 @@ where
     };
 
     let mut active = grant.into_active_model();
-    active.revoked_at = Set(Some(Utc::now().naive_utc()));
+    active.revoked_at = Set(Some(Utc::now()));
     if let Err(e) = active.update(&app.db).await {
         tracing::error!("Failed to revoke grant on share {}: {:?}", share_id, e);
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();

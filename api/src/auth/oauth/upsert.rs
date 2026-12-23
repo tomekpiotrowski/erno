@@ -79,7 +79,7 @@ where
             // pre-registered this email cannot log in with their password after
             // the real owner verifies via OAuth (pre-account takeover).
             let mut am: user::ActiveModel = u.into();
-            am.email_verified_at = Set(Some(Utc::now().naive_utc()));
+            am.email_verified_at = Set(Some(Utc::now()));
             am.password_hash = Set(None);
             (am.update(&txn).await.map_err(|e| e.to_string())?, false)
         } else {
@@ -91,7 +91,7 @@ where
             user::ActiveModel {
                 email: Set(email.clone()),
                 password_hash: Set(None),
-                email_verified_at: Set(Some(Utc::now().naive_utc())),
+                email_verified_at: Set(Some(Utc::now())),
                 ..Default::default()
             }
             .insert(&txn)

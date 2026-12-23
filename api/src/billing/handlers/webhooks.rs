@@ -4,7 +4,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
 use stripe::{Event, EventObject, EventType, Webhook};
 use uuid::Uuid;
@@ -136,12 +136,12 @@ async fn handle_checkout_completed<ExtraConfig: Clone + Send + Sync + 'static>(
         },
     };
 
-    let now = Utc::now().naive_utc();
+    let now = Utc::now();
     let (status, period_start, period_end, cancel_at_period_end) = match &fetched_sub {
         Some(sub) => (
             stripe_status_to_ours(&sub.status),
-            timestamp_to_naive(sub.current_period_start),
-            timestamp_to_naive(sub.current_period_end),
+            timestamp_to_datetime(sub.current_period_start),
+            timestamp_to_datetime(sub.current_period_end),
             sub.cancel_at_period_end,
         ),
         None => {
@@ -245,8 +245,8 @@ async fn handle_subscription_updated<ExtraConfig: Clone + Send + Sync + 'static>
 
     let previous_status = existing.status.clone();
     let status = stripe_status_to_ours(&subscription.status);
-    let period_start = timestamp_to_naive(subscription.current_period_start);
-    let period_end = timestamp_to_naive(subscription.current_period_end);
+    let period_start = timestamp_to_datetime(subscription.current_period_start);
+    let period_end = timestamp_to_datetime(subscription.current_period_end);
     let cancel_at_period_end = subscription.cancel_at_period_end;
 
     // Ignore out-of-order replays from an earlier billing period unless the
@@ -254,7 +254,7 @@ async fn handle_subscription_updated<ExtraConfig: Clone + Send + Sync + 'static>
     // because Stripe timestamps have 1-second resolution while DB timestamps
     // may carry sub-second microseconds.
     if status != SubscriptionStatus::Canceled
-        && subscription.current_period_end < existing.current_period_end.and_utc().timestamp()
+        && subscription.current_period_end < existing.current_period_end.timestamp()
     {
         txn.commit().await?;
         return Ok(());
@@ -265,7 +265,7 @@ async fn handle_subscription_updated<ExtraConfig: Clone + Send + Sync + 'static>
     active_model.current_period_start = Set(period_start);
     active_model.current_period_end = Set(period_end);
     active_model.cancel_at_period_end = Set(cancel_at_period_end);
-    active_model.updated_at = Set(Utc::now().naive_utc());
+    active_model.updated_at = Set(Utc::now());
     active_model.update(&txn).await?;
 
     // Keep the user cache in sync in both directions: clear when leaving
@@ -319,7 +319,7 @@ async fn handle_subscription_deleted<ExtraConfig: Clone + Send + Sync + 'static>
     let previous_status = existing.status.clone();
     let mut active_model: stripe_subscription::ActiveModel = existing.clone().into();
     active_model.status = Set(SubscriptionStatus::Canceled);
-    active_model.updated_at = Set(Utc::now().naive_utc());
+    active_model.updated_at = Set(Utc::now());
     active_model.update(&txn).await?;
 
     let currently_active = user::Entity::find_by_id(existing.user_id)
@@ -371,14 +371,14 @@ async fn handle_payment_succeeded<ExtraConfig: Clone + Send + Sync + 'static>(
     let mut active_model: stripe_subscription::ActiveModel = existing.clone().into();
     if let Some(period_end) = invoice.period_end {
         // Ignore a replayed invoice from an earlier billing period (whole-second comparison).
-        if period_end < existing.current_period_end.and_utc().timestamp() {
+        if period_end < existing.current_period_end.timestamp() {
             txn.commit().await?;
             return Ok(());
         }
-        active_model.current_period_end = Set(timestamp_to_naive(period_end));
+        active_model.current_period_end = Set(timestamp_to_datetime(period_end));
     }
     active_model.status = Set(SubscriptionStatus::Active);
-    active_model.updated_at = Set(Utc::now().naive_utc());
+    active_model.updated_at = Set(Utc::now());
     active_model.update(&txn).await?;
 
     // Restore cached subscription access if a previous payment failure cleared it.
@@ -426,7 +426,7 @@ async fn handle_payment_failed<ExtraConfig: Clone + Send + Sync + 'static>(
         return Ok(());
     }
     if let Some(period_end) = invoice.period_end {
-        if period_end < preflight.current_period_end.and_utc().timestamp() {
+        if period_end < preflight.current_period_end.timestamp() {
             return Ok(());
         }
     }
@@ -478,7 +478,7 @@ async fn handle_payment_failed<ExtraConfig: Clone + Send + Sync + 'static>(
         return Ok(());
     }
     if let Some(period_end) = invoice.period_end {
-        if period_end < existing.current_period_end.and_utc().timestamp() {
+        if period_end < existing.current_period_end.timestamp() {
             txn.commit().await?;
             return Ok(());
         }
@@ -494,7 +494,7 @@ async fn handle_payment_failed<ExtraConfig: Clone + Send + Sync + 'static>(
     let updated = stripe_subscription::Entity::update_many()
         .set(stripe_subscription::ActiveModel {
             status: Set(target_status.clone()),
-            updated_at: Set(Utc::now().naive_utc()),
+            updated_at: Set(Utc::now()),
             ..Default::default()
         })
         .filter(stripe_subscription::Column::Id.eq(existing.id))
@@ -550,10 +550,8 @@ fn stripe_status_to_ours(status: &stripe::SubscriptionStatus) -> SubscriptionSta
     }
 }
 
-fn timestamp_to_naive(ts: stripe::Timestamp) -> NaiveDateTime {
-    DateTime::from_timestamp(ts, 0)
-        .unwrap_or_else(Utc::now)
-        .naive_utc()
+fn timestamp_to_datetime(ts: stripe::Timestamp) -> DateTime<Utc> {
+    DateTime::from_timestamp(ts, 0).unwrap_or_else(Utc::now)
 }
 
 #[cfg(test)]
@@ -562,6 +560,7 @@ mod tests {
     use crate::database::migrations::Migrator;
     use crate::tests::{no_fixtures, setup_test, test_boot, verified_user};
     use axum::Router;
+    use chrono::TimeDelta;
 
     fn empty_router(_app: App) -> Router {
         Router::new()
@@ -572,7 +571,7 @@ mod tests {
         user_id: Uuid,
         stripe_sub_id: &str,
     ) -> stripe_subscription::Model {
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
         stripe_subscription::ActiveModel {
             user_id: Set(user_id),
             stripe_customer_id: Set("cus_test123".to_string()),
@@ -580,7 +579,7 @@ mod tests {
             plan: Set("pro".to_string()),
             status: Set(SubscriptionStatus::Canceled),
             current_period_start: Set(now),
-            current_period_end: Set(now + chrono::Duration::days(30)),
+            current_period_end: Set(now + TimeDelta::days(30)),
             cancel_at_period_end: Set(true),
             created_at: Set(now),
             updated_at: Set(now),
@@ -599,7 +598,7 @@ mod tests {
 
         let invoice = stripe::Invoice {
             subscription: Some(stripe::Expandable::Id("sub_canceled_1".parse().unwrap())),
-            period_end: Some((Utc::now() + chrono::Duration::days(60)).timestamp()),
+            period_end: Some((Utc::now() + TimeDelta::days(60)).timestamp()),
             ..Default::default()
         };
 
@@ -631,7 +630,7 @@ mod tests {
             id: "sub_canceled_2".parse().unwrap(),
             status: stripe::SubscriptionStatus::Active,
             current_period_start: Utc::now().timestamp(),
-            current_period_end: (Utc::now() + chrono::Duration::days(60)).timestamp(),
+            current_period_end: (Utc::now() + TimeDelta::days(60)).timestamp(),
             ..Default::default()
         };
 
@@ -673,7 +672,7 @@ mod tests {
     async fn retried_incomplete_event_does_not_downgrade_active_subscription() {
         let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
         let u = verified_user(&t.db, "active_sub@example.com", "password123").await;
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
         let sub = stripe_subscription::ActiveModel {
             user_id: Set(u.id),
             stripe_customer_id: Set("cus_inc".to_string()),
@@ -681,7 +680,7 @@ mod tests {
             plan: Set("pro".to_string()),
             status: Set(SubscriptionStatus::Active),
             current_period_start: Set(now),
-            current_period_end: Set(now + chrono::Duration::days(30)),
+            current_period_end: Set(now + TimeDelta::days(30)),
             cancel_at_period_end: Set(false),
             created_at: Set(now),
             updated_at: Set(now),
@@ -704,7 +703,7 @@ mod tests {
             id: "sub_inc_1".parse().unwrap(),
             status: stripe::SubscriptionStatus::Incomplete,
             current_period_start: Utc::now().timestamp(),
-            current_period_end: (Utc::now() + chrono::Duration::days(30)).timestamp(),
+            current_period_end: (Utc::now() + TimeDelta::days(30)).timestamp(),
             ..Default::default()
         };
         handle_subscription_updated(&t.app(), delayed_incomplete)
@@ -730,7 +729,7 @@ mod tests {
     async fn paused_and_unpaid_subscriptions_recover_when_paid_or_resumed() {
         let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
         let u = verified_user(&t.db, "paused@example.com", "password123").await;
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
         let sub = stripe_subscription::ActiveModel {
             user_id: Set(u.id),
             stripe_customer_id: Set("cus_pause".to_string()),
@@ -738,7 +737,7 @@ mod tests {
             plan: Set("pro".to_string()),
             status: Set(SubscriptionStatus::Active),
             current_period_start: Set(now),
-            current_period_end: Set(now + chrono::Duration::days(30)),
+            current_period_end: Set(now + TimeDelta::days(30)),
             cancel_at_period_end: Set(false),
             created_at: Set(now),
             updated_at: Set(now),
@@ -762,7 +761,7 @@ mod tests {
             id: "sub_pause_1".parse().unwrap(),
             status: stripe::SubscriptionStatus::Paused,
             current_period_start: Utc::now().timestamp(),
-            current_period_end: (Utc::now() + chrono::Duration::days(30)).timestamp(),
+            current_period_end: (Utc::now() + TimeDelta::days(30)).timestamp(),
             ..Default::default()
         };
         handle_subscription_updated(&t.app(), paused).await.unwrap();
@@ -784,7 +783,7 @@ mod tests {
             id: "sub_pause_1".parse().unwrap(),
             status: stripe::SubscriptionStatus::Active,
             current_period_start: Utc::now().timestamp(),
-            current_period_end: (Utc::now() + chrono::Duration::days(60)).timestamp(),
+            current_period_end: (Utc::now() + TimeDelta::days(60)).timestamp(),
             ..Default::default()
         };
         handle_subscription_updated(&t.app(), resumed)
@@ -808,7 +807,7 @@ mod tests {
     async fn stale_payment_failed_from_earlier_period_does_not_revoke_active_access() {
         let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
         let u = verified_user(&t.db, "stale_fail@example.com", "password123").await;
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
         let sub = stripe_subscription::ActiveModel {
             user_id: Set(u.id),
             stripe_customer_id: Set("cus_sf".to_string()),
@@ -816,7 +815,7 @@ mod tests {
             plan: Set("pro".to_string()),
             status: Set(SubscriptionStatus::Active),
             current_period_start: Set(now),
-            current_period_end: Set(now + chrono::Duration::days(30)),
+            current_period_end: Set(now + TimeDelta::days(30)),
             cancel_at_period_end: Set(false),
             created_at: Set(now),
             updated_at: Set(now),
@@ -837,7 +836,7 @@ mod tests {
 
         let earlier_failed_invoice = stripe::Invoice {
             subscription: Some(stripe::Expandable::Id("sub_sf_1".parse().unwrap())),
-            period_end: Some((Utc::now() - chrono::Duration::seconds(5)).timestamp()),
+            period_end: Some((Utc::now() - TimeDelta::seconds(5)).timestamp()),
             ..Default::default()
         };
         handle_payment_failed(&t.app(), earlier_failed_invoice)
@@ -897,7 +896,7 @@ mod tests {
     async fn payment_failed_returns_err_and_keeps_active_access_if_stripe_verify_fails() {
         let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
         let u = verified_user(&t.db, "verify_fail@example.com", "password123").await;
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
         let sub = stripe_subscription::ActiveModel {
             user_id: Set(u.id),
             stripe_customer_id: Set("cus_vf".to_string()),
@@ -905,7 +904,7 @@ mod tests {
             plan: Set("pro".to_string()),
             status: Set(SubscriptionStatus::Active),
             current_period_start: Set(now),
-            current_period_end: Set(now + chrono::Duration::days(30)),
+            current_period_end: Set(now + TimeDelta::days(30)),
             cancel_at_period_end: Set(false),
             created_at: Set(now),
             updated_at: Set(now),
@@ -938,7 +937,7 @@ mod tests {
 
         let failed_invoice = stripe::Invoice {
             subscription: Some(stripe::Expandable::Id("sub_verify_fail_1".parse().unwrap())),
-            period_end: Some((Utc::now() + chrono::Duration::days(30)).timestamp()),
+            period_end: Some((Utc::now() + TimeDelta::days(30)).timestamp()),
             ..Default::default()
         };
 
@@ -966,7 +965,7 @@ mod tests {
     async fn payment_failed_marks_active_subscription_past_due_and_clears_cache() {
         let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
         let u = verified_user(&t.db, "pay_fail@example.com", "password123").await;
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
         let sub = stripe_subscription::ActiveModel {
             user_id: Set(u.id),
             stripe_customer_id: Set("cus_pf".to_string()),
@@ -974,7 +973,7 @@ mod tests {
             plan: Set("pro".to_string()),
             status: Set(SubscriptionStatus::Active),
             current_period_start: Set(now),
-            current_period_end: Set(now + chrono::Duration::days(30)),
+            current_period_end: Set(now + TimeDelta::days(30)),
             cancel_at_period_end: Set(false),
             created_at: Set(now),
             updated_at: Set(now),
@@ -995,7 +994,7 @@ mod tests {
 
         let failed_invoice = stripe::Invoice {
             subscription: Some(stripe::Expandable::Id("sub_pf_1".parse().unwrap())),
-            period_end: Some((Utc::now() + chrono::Duration::days(30)).timestamp()),
+            period_end: Some((Utc::now() + TimeDelta::days(30)).timestamp()),
             ..Default::default()
         };
         handle_payment_failed(&t.app(), failed_invoice)

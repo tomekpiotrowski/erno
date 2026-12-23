@@ -1769,6 +1769,7 @@ dependencies = [
  "jsonwebtoken",
  "lets_expect",
  "lettre",
+ "libc",
  "log",
  "metrics",
  "metrics-exporter-prometheus",

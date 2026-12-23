@@ -7,7 +7,7 @@ pub mod register;
 pub mod resend_verification;
 pub mod verify_email;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
 
 use crate::{
@@ -62,8 +62,7 @@ where
     let access_token = generate_token(&app.config, user.id, user.token_version)?;
 
     let raw_refresh = generate_secure_token(64);
-    let expires_at =
-        Utc::now().naive_utc() + chrono::Duration::days(app.config.auth.refresh_token_days as i64);
+    let expires_at = Utc::now() + TimeDelta::days(app.config.auth.refresh_token_days as i64);
 
     user_token::ActiveModel {
         user_id: Set(user.id),

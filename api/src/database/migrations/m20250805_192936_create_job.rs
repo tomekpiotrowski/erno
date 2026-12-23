@@ -1,6 +1,6 @@
 use sea_orm_migration::{
     prelude::*,
-    schema::{json_binary, string, timestamp, uuid},
+    schema::{json_binary, string, timestamp_with_time_zone, uuid},
 };
 
 #[derive(DeriveMigrationName)]
@@ -20,12 +20,12 @@ impl MigrationTrait for Migration {
                             .default(Expr::cust("gen_random_uuid()")),
                     )
                     .col(
-                        timestamp(Job::CreatedAt)
+                        timestamp_with_time_zone(Job::CreatedAt)
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )
                     .col(
-                        timestamp(Job::UpdatedAt)
+                        timestamp_with_time_zone(Job::UpdatedAt)
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )
@@ -43,7 +43,11 @@ impl MigrationTrait for Migration {
                             .not_null()
                             .default(0),
                     )
-                    .col(ColumnDef::new(Job::NextExecutionAt).timestamp().null())
+                    .col(
+                        ColumnDef::new(Job::NextExecutionAt)
+                            .timestamp_with_time_zone()
+                            .null(),
+                    )
                     .to_owned(),
             )
             .await?;
@@ -64,8 +68,8 @@ impl MigrationTrait for Migration {
                             .string_len(32)
                             .not_null(),
                     )
-                    .col(timestamp(JobExecution::StartedAt).not_null())
-                    .col(timestamp(JobExecution::FinishedAt).not_null())
+                    .col(timestamp_with_time_zone(JobExecution::StartedAt).not_null())
+                    .col(timestamp_with_time_zone(JobExecution::FinishedAt).not_null())
                     .col(
                         ColumnDef::new(JobExecution::ExecutionTimeMs)
                             .big_integer()
@@ -73,7 +77,7 @@ impl MigrationTrait for Migration {
                     )
                     .col(ColumnDef::new(JobExecution::FailureReason).string().null())
                     .col(
-                        timestamp(JobExecution::CreatedAt)
+                        timestamp_with_time_zone(JobExecution::CreatedAt)
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )

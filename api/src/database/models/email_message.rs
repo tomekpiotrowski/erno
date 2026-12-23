@@ -1,4 +1,4 @@
-use chrono::NaiveDateTime;
+use chrono::{DateTime, Utc};
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
@@ -14,8 +14,8 @@ pub struct Model {
     pub job_id: Option<Uuid>,
     pub status: String,
     pub error: Option<String>,
-    pub sent_at: Option<NaiveDateTime>,
-    pub created_at: NaiveDateTime,
+    pub sent_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

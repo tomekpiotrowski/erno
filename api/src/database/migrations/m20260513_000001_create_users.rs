@@ -1,6 +1,6 @@
 use sea_orm_migration::{
     prelude::*,
-    schema::{string, timestamp, uuid},
+    schema::{string, timestamp_with_time_zone, uuid},
 };
 
 #[derive(DeriveMigrationName)]
@@ -21,14 +21,18 @@ impl MigrationTrait for Migration {
                     )
                     .col(string(Users::Email).not_null().unique_key())
                     .col(string(Users::PasswordHash).not_null())
-                    .col(ColumnDef::new(Users::EmailVerifiedAt).timestamp().null())
                     .col(
-                        timestamp(Users::CreatedAt)
+                        ColumnDef::new(Users::EmailVerifiedAt)
+                            .timestamp_with_time_zone()
+                            .null(),
+                    )
+                    .col(
+                        timestamp_with_time_zone(Users::CreatedAt)
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )
                     .col(
-                        timestamp(Users::UpdatedAt)
+                        timestamp_with_time_zone(Users::UpdatedAt)
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )

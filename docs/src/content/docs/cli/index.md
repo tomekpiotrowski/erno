@@ -296,7 +296,15 @@ erno test --package puzzles
 erno test --api -- health
 ```
 
-Runs each selected package's `test` steps. Ensures the test database from `api/config/test.toml` exists first when any selected package sets `database = true` or is the e2e package. The e2e package is special-cased: the CLI allocates two free ports, boots the API against the test database, waits for `/liveness`, runs Playwright, and tears the API down. See [Testing](/api/testing/).
+Runs each selected package's `test` steps. Ensures the test database from `api/config/test.toml` exists first when any selected package sets `database = true` or is the e2e package. The e2e package is special-cased: the CLI allocates two free ports, boots the API, waits for `/liveness`, runs Playwright, and tears the API down. See [Testing](/api/testing/).
+
+Runs never share a database, so separate git worktrees of a project, or two runs in the same one, can test at the same time:
+
+- Every Rust test program creates `<test database>_run_<process id>` for itself, through Erno's [test setup](/api/testing/#a-database-per-test-run).
+- The end-to-end API gets `<test database>_run_<erno's process id>`, passed as `APP__DATABASE__URL`. Its job queue and mock inbox (`/dev/emails`) are its own. The database is dropped after a passing run. After a failing one it is kept and its name printed.
+- Each run database is labelled `erno test run: host=<machine> pid=<process id>`. The next run drops the ones whose process has finished.
+
+Creating them needs an admin role: `ERNO_ADMIN_DATABASE_URL` if set, otherwise the one in `~/.erno/config.toml`. Without either, as in continuous integration, everything uses the database in `config/test.toml`, as before.
 
 ---
 
@@ -315,7 +323,7 @@ Deletes:
 - `.erno/` (dev log, run lock)
 - package caches: `target`, `node_modules`, `dist`, `.angular`, `.astro`, Playwright `test-results` / `playwright-report`
 
-Drops the local development and test databases named in each package's `config/development.toml` and `config/test.toml`, then recreates them empty so the next `erno dev` can migrate and re-seed. Does not drop the app's PostgreSQL role.
+Drops the local development and test databases named in each package's `config/development.toml` and `config/test.toml`, then recreates them empty so the next `erno dev` can migrate and re-seed. Does not drop the app's PostgreSQL role. Also drops leftover [test run databases](#test): those labelled by a finished process on this machine. A run that is still going is left alone.
 
 Leaves source, checked-in config, `.env`, `config/local.toml`, deploy secrets, and `~/.erno/config.toml`. Refuses if `erno dev` is still running.
 

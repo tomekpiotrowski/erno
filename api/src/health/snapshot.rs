@@ -6,8 +6,8 @@
 //! means a worker died, that `sync_push_queue` backing up means clients are
 //! about to see stale data.
 
-use chrono::NaiveDateTime;
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// A point-in-time reading of one application instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,7 +19,8 @@ pub struct HealthSnapshot {
     /// Deployment environment.
     pub environment: String,
     /// When the reading was taken, UTC.
-    pub reported_at: NaiveDateTime,
+    #[serde(deserialize_with = "utc_with_or_without_zone")]
+    pub reported_at: DateTime<Utc>,
     /// Background job queue.
     pub jobs: JobHealth,
     /// Offline sync fan-out.
@@ -28,6 +29,22 @@ pub struct HealthSnapshot {
     pub database: DatabaseHealth,
     /// Live push connections.
     pub websocket: WebSocketHealth,
+}
+
+/// Read a time with a zone, or a zoneless one as UTC.
+///
+/// Applications on Erno 0.5 or older send `reported_at` without a zone. One
+/// collector watches every application, and they upgrade one at a time, so it
+/// must keep reading both.
+fn utc_with_or_without_zone<'de, D>(deserializer: D) -> Result<DateTime<Utc>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let text = String::deserialize(deserializer)?;
+    DateTime::parse_from_rfc3339(&text)
+        .map(|time| time.with_timezone(&Utc))
+        .or_else(|_| text.parse::<NaiveDateTime>().map(|time| time.and_utc()))
+        .map_err(serde::de::Error::custom)
 }
 
 /// Background job queue health.
@@ -70,4 +87,45 @@ pub struct DatabaseHealth {
 pub struct WebSocketHealth {
     /// Users with at least one open socket.
     pub connections: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{DateTime, Utc};
+    use lets_expect::lets_expect;
+    use serde_json::{json, Value};
+
+    use super::HealthSnapshot;
+
+    fn snapshot(reported_at: &str) -> Value {
+        json!({
+            "instance": "web-1",
+            "release": null,
+            "environment": "production",
+            "reported_at": reported_at,
+            "jobs": {"pending": 0, "pending_retry": 0, "running": 0, "failed_last_hour": 0, "oldest_pending_age_seconds": null, "stuck_running": 0},
+            "sync": {"push_queue_depth": 0, "oldest_push_age_seconds": null},
+            "database": {"pool_size": 1, "pool_idle": 1},
+            "websocket": {"connections": 0}
+        })
+    }
+
+    fn reported_at(text: &str) -> Option<DateTime<Utc>> {
+        serde_json::from_value::<HealthSnapshot>(snapshot(text))
+            .ok()
+            .map(|s| s.reported_at)
+    }
+
+    fn utc(text: &str) -> Option<DateTime<Utc>> {
+        Some(text.parse().unwrap())
+    }
+
+    lets_expect! {
+        expect(reported_at(text)) {
+            when(text = "2026-12-23T20:03:18.5Z") as utc { to equal(utc("2026-12-23T20:03:18.5Z")) }
+            when(text = "2026-12-23T21:03:18.5+01:00") as another_zone { to equal(utc("2026-12-23T20:03:18.5Z")) }
+            when(text = "2026-12-23T20:03:18.5") as no_zone_from_an_older_erno { to equal(utc("2026-12-23T20:03:18.5Z")) }
+            when(text = "yesterday") as not_a_time { to be_none }
+        }
+    }
 }

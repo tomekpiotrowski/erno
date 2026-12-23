@@ -130,7 +130,7 @@ fn last_active_throttle() -> Duration {
 /// Best-effort activity timestamp update; a failure here must never fail
 /// an otherwise-valid authenticated request.
 async fn touch_last_active(db: &DatabaseConnection, user: &user::Model) {
-    let now = Utc::now().naive_utc();
+    let now = Utc::now();
     let stale = user
         .last_active_at
         .is_none_or(|t| now - t > last_active_throttle());

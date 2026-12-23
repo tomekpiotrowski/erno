@@ -40,6 +40,22 @@ async fn health_is_public() {
 
 Each call creates a one-connection pool and `BEGIN`. Dropping `TestUtils` issues `ROLLBACK`. Schema drop + migrate + optional fixtures run once per process.
 
+## A database per test run
+
+Each test program (the library's tests, and each `tests/*.rs` file) runs on a Postgres database of its own, so two runs never share one. That holds whether the second run comes from another git worktree of the project or starts in the same one while the first is still going.
+
+The first `setup_test` in a process:
+
+1. **Finds admin access.** It uses `ERNO_ADMIN_DATABASE_URL`, or failing that `[postgres].admin_url` in `~/.erno/config.toml`, which `erno setup` writes.
+2. **Drops leftovers.** Any run database of the same test database left by a process that has finished on this machine is dropped.
+3. **Creates its own database**, named `<test database>_run_<process id>`, for example `acme_api_test_run_48121`. It is created as the admin role and owned by the role in `config/test.toml`. If the admin role can't hand ownership to that role, the database stays admin-owned, and the app role is granted access and its public schema. The app role never needs permission to create databases.
+4. **Labels it** with the comment `erno test run: host=<machine> pid=<process id>`. On Linux, `<machine>` is the machine's name plus its process-id namespace, so a container sharing the host's name still counts as a different machine. Only databases carrying that label, named that way and made on this machine are ever dropped. A database that already has this run's name but can't be shown to be a finished run from here is left alone, and the tests fall back.
+5. **Points every connection at it**: the schema set-up, each test's connection, `TestUtils.config` and `test.app()`.
+
+Rust tests have no hook that runs after the last test, so a run's database stays until the next test run on the machine drops it. Until then you can look inside it after a failure. `erno clean` drops leftovers too.
+
+Without admin access, as in continuous integration, or if creating the database fails, tests use the database in `config/test.toml` exactly as before. A failure is printed with the reason. The same happens when the address in `config/test.toml` names no role, because there would be no one to give the database to.
+
 `erno::tests::test_boot(router)` builds a minimal `BootConfig<()>` for this crate's own tests.
 
 ## Factories, not YAML fixtures
@@ -98,9 +114,9 @@ erno test --package puzzles  # one package by name
 erno test --api -- health    # pass-through; one package only
 ```
 
-The test database in `api/config/test.toml` is created if missing. Which packages exist, and what each one runs, comes from [`erno.toml`](/cli/#the-package-manifest) in the project root.
+The test database in `api/config/test.toml` is created if missing. It is what everything falls back to without admin access. With admin access, each test program runs on [a database of its own](#a-database-per-test-run), and so does the API that the end-to-end tests talk to. Which packages exist, and what each one runs, comes from [`erno.toml`](/cli/#the-package-manifest) in the project root.
 
-`erno test --e2e` binds the API and `ng serve` to unused ports (not `3000`/`4200`) and passes `API_URL` / `APP_URL` into Playwright and the app bundle. It compiles the API (`cargo build`) before waiting on `/liveness`, so a cold compile does not burn the boot window. A leftover `erno dev` on the usual ports cannot satisfy `/liveness`.
+`erno test --e2e` binds the API and `ng serve` to unused ports (not `3000`/`4200`) and passes `API_URL` / `APP_URL` into Playwright and the app bundle. It compiles the API (`cargo build`) before waiting on `/liveness`, so a cold compile does not burn the boot window. A leftover `erno dev` on the usual ports cannot satisfy `/liveness`. The API runs on `<test database>_run_<erno's process id>`, so a second `erno test` at the same time keeps its own job queue and mock inbox. The database is dropped after a passing run. After a failing one it is kept and its name printed, and the next test run drops it.
 
 Apps from `erno new` ship `.github/workflows/ci.yml` that mirrors `erno lint` and `erno test`.
 

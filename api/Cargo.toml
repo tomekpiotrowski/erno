@@ -19,7 +19,7 @@ default = ["stripe", "s3"]
 stripe = ["dep:async-stripe"]
 # The S3-compatible file storage backend. Local storage does not need it.
 s3 = ["dep:aws-sdk-s3", "dep:aws-config"]
-test-utils = ["dep:axum-test", "dep:lets_expect"]
+test-utils = ["dep:axum-test", "dep:lets_expect", "dep:libc"]
 
 [dependencies]
 erno-error-reporting-types = { workspace = true }
@@ -69,6 +69,8 @@ bytes = "1"
 reqwest = { workspace = true }
 axum-test = { workspace = true, optional = true }
 lets_expect = { workspace = true, optional = true }
+# Process and host checks for the per-run test databases (`test-utils`).
+libc = { version = "0.2", optional = true }
 metrics = "0.24"
 mime_guess = "2"
 metrics-exporter-prometheus = "0.16"
@@ -78,5 +80,6 @@ prost = "0.14"
 
 [dev-dependencies]
 axum-test = { workspace = true }
+libc = "0.2"
 toml = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }

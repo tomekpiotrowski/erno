@@ -9,6 +9,7 @@ use tokio_postgres::NoTls;
 use crate::commands::dev::{parse_table_string, resolve_project_root, running_pid};
 use crate::commands::packages::{load_packages, Package};
 use crate::global_config::GlobalConfig;
+use crate::run_database;
 use crate::ui;
 
 const ARTIFACTS: &[&str] = &[
@@ -247,6 +248,61 @@ async fn reset_databases(admin_url: &str, dbs: &[PlannedDatabase]) -> Result<(),
     }
 }
 
+/// The test database names, whose leftover run databases clean also drops.
+fn test_bases(root: &Path, packages: &[Package]) -> Vec<String> {
+    let mut bases = BTreeSet::new();
+    for base in package_bases(packages) {
+        let path = root.join(&base).join("config").join("test.toml");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(name) =
+            parse_table_string(&raw, "database", "url").and_then(|url| database_name(&url))
+        {
+            bases.insert(name);
+        }
+    }
+    bases.into_iter().collect()
+}
+
+/// Run databases from finished `erno test` and `cargo test` runs on this machine.
+///
+/// Empty when Postgres or the admin role can't be reached: there is nothing
+/// to drop then, and the rest of clean still works.
+async fn collect_leftovers(bases: &[String]) -> Vec<String> {
+    if bases.is_empty() || postgres_ready().is_err() {
+        return Vec::new();
+    }
+    let Some(admin_url) = run_database::admin_url() else {
+        return Vec::new();
+    };
+    let Ok(admin) = run_database::connect(&admin_url).await else {
+        return Vec::new();
+    };
+    run_database::leftovers(&admin, bases, &run_database::host_name()).await
+}
+
+async fn drop_leftovers(admin_url: &str, names: &[String]) -> Result<(), String> {
+    let admin = run_database::connect(admin_url)
+        .await
+        .map_err(|e| format!("could not connect as admin: {e}"))?;
+    let mut failed = false;
+    for name in names {
+        match run_database::drop_database(&admin, name).await {
+            Ok(()) => ui::ok(format!("dropped {name}")),
+            Err(e) => {
+                ui::warn(format!("could not drop {name}: {e}"));
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        Err("could not drop every leftover test database".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn collect_databases(root: &Path, packages: &[Package]) -> Result<Vec<PlannedDatabase>, String> {
     let mut found: BTreeMap<String, PlannedDatabase> = BTreeMap::new();
     for base in package_bases(packages) {
@@ -304,9 +360,10 @@ pub async fn handle_clean(args: CleanArgs) -> ui::Cmd {
     let packages = load_packages(&root)?;
     let dirs = collect_dirs(&root, &packages);
     let dbs = collect_databases(&root, &packages)?;
+    let leftovers = collect_leftovers(&test_bases(&root, &packages)).await;
 
     ui::section(ui::icon::CLEAN, "Clean");
-    if dirs.is_empty() && dbs.is_empty() {
+    if dirs.is_empty() && dbs.is_empty() && leftovers.is_empty() {
         ui::finished(ui::icon::DONE, "already clean");
         return Ok(());
     }
@@ -317,11 +374,17 @@ pub async fn handle_clean(args: CleanArgs) -> ui::Cmd {
     for db in &dbs {
         ui::info(&db.name);
     }
+    for name in &leftovers {
+        ui::info(format!("{name} (left by a finished test run)"));
+    }
 
     if args.dry_run {
         ui::finished(
             ui::icon::DONE,
-            format!("dry run: {}", applied_summary(dirs.len(), dbs.len())),
+            format!(
+                "dry run: {}",
+                applied_summary(dirs.len(), dbs.len() + leftovers.len())
+            ),
         );
         return Ok(());
     }
@@ -329,7 +392,10 @@ pub async fn handle_clean(args: CleanArgs) -> ui::Cmd {
     match should_proceed(args.yes, std::io::stdin().is_terminal())? {
         Proceed::Yes => {}
         Proceed::Ask => {
-            if !ui::confirm(confirm_question(dirs.len(), dbs.len()), false) {
+            if !ui::confirm(
+                confirm_question(dirs.len(), dbs.len() + leftovers.len()),
+                false,
+            ) {
                 ui::warn("cancelled");
                 return Ok(());
             }
@@ -348,6 +414,10 @@ pub async fn handle_clean(args: CleanArgs) -> ui::Cmd {
             .admin_url;
         reset_databases(&admin_url, &dbs).await?;
     }
+    // Listed above only when the admin role was reachable, so it is set.
+    if let Some(admin_url) = run_database::admin_url().filter(|_| !leftovers.is_empty()) {
+        drop_leftovers(&admin_url, &leftovers).await?;
+    }
 
     let mut dir_failed = false;
     for result in remove_dirs(&root, &dirs) {
@@ -363,7 +433,10 @@ pub async fn handle_clean(args: CleanArgs) -> ui::Cmd {
         return Err("could not remove every artifact".into());
     }
 
-    ui::finished(ui::icon::DONE, applied_summary(dirs.len(), dbs.len()));
+    ui::finished(
+        ui::icon::DONE,
+        applied_summary(dirs.len(), dbs.len() + leftovers.len()),
+    );
     Ok(())
 }
 
@@ -525,6 +598,32 @@ mod tests {
         let names: Vec<_> = dbs.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["app_development", "app_test"]);
         assert_eq!(dbs[0].user.as_deref(), Some("app"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn leftover_bases_are_the_test_databases_only() {
+        let root = temp("test-bases");
+        write_db_url(
+            &root,
+            "api/config/development.toml",
+            "postgres://app:secret@localhost/app_development",
+        );
+        write_db_url(
+            &root,
+            "api/config/test.toml",
+            "postgres://app:secret@localhost/app_test",
+        );
+        write_db_url(
+            &root,
+            "reports/config/test.toml",
+            "postgres://app:secret@localhost/reports_test",
+        );
+        touch_file(&root, "www/config/test.toml", "[server]\nport = 1\n");
+        assert_eq!(
+            test_bases(&root, &[pkg("api", "api"), pkg("reports", "reports")]),
+            vec!["app_test", "reports_test"]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

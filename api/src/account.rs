@@ -181,7 +181,7 @@ mod tests {
         user::ActiveModel {
             email: Set(email.to_string()),
             password_hash: Set(Some(hash_password("password123").unwrap())),
-            email_verified_at: Set(Some(Utc::now().naive_utc())),
+            email_verified_at: Set(Some(Utc::now())),
             ..Default::default()
         }
         .insert(db)
@@ -197,7 +197,7 @@ mod tests {
         subscription_id: &str,
         status: SubscriptionStatus,
     ) {
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
         stripe_subscription::ActiveModel {
             id: Set(Uuid::new_v4()),
             user_id: Set(user_id),
@@ -255,7 +255,7 @@ mod tests {
             user_id: Uuid,
         ) -> Result<(), DbErr> {
             use crate::storage::models::file;
-            let now = Utc::now().naive_utc();
+            let now = Utc::now();
             file::ActiveModel {
                 id: Set(user_id), // reuse user_id so the test can find it
                 key: Set(format!("partial/{user_id}")),

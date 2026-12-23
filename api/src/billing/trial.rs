@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, Set,
 };
@@ -26,8 +26,8 @@ pub async fn create_trial(
     }
 
     let plan = plan.into();
-    let active_until = Utc::now().naive_utc() + chrono::Duration::days(days as i64);
-    let now = Utc::now().naive_utc();
+    let active_until = Utc::now() + TimeDelta::days(days as i64);
+    let now = Utc::now();
 
     let inserted = trial_subscription::ActiveModel {
         user_id: Set(user_id),

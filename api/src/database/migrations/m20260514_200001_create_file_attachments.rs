@@ -1,6 +1,6 @@
 use sea_orm_migration::{
     prelude::*,
-    schema::{string, timestamp, uuid},
+    schema::{string, timestamp_with_time_zone, uuid},
 };
 
 #[derive(DeriveMigrationName)]
@@ -24,12 +24,12 @@ impl MigrationTrait for Migration {
                     .col(uuid(FileAttachments::RecordId).not_null())
                     .col(uuid(FileAttachments::FileId).not_null())
                     .col(
-                        timestamp(FileAttachments::CreatedAt)
+                        timestamp_with_time_zone(FileAttachments::CreatedAt)
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )
                     .col(
-                        timestamp(FileAttachments::UpdatedAt)
+                        timestamp_with_time_zone(FileAttachments::UpdatedAt)
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )

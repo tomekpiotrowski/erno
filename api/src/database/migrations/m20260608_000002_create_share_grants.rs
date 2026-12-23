@@ -1,6 +1,6 @@
 use sea_orm_migration::{
     prelude::*,
-    schema::{timestamp, timestamp_null, uuid},
+    schema::{timestamp_with_time_zone, timestamp_with_time_zone_null, uuid},
 };
 
 #[derive(DeriveMigrationName)]
@@ -21,15 +21,15 @@ impl MigrationTrait for Migration {
                     )
                     .col(uuid(ShareGrants::ShareId).not_null())
                     .col(uuid(ShareGrants::UserId).not_null())
-                    .col(timestamp_null(ShareGrants::NotifiedAt))
-                    .col(timestamp_null(ShareGrants::RevokedAt))
+                    .col(timestamp_with_time_zone_null(ShareGrants::NotifiedAt))
+                    .col(timestamp_with_time_zone_null(ShareGrants::RevokedAt))
                     .col(
-                        timestamp(ShareGrants::CreatedAt)
+                        timestamp_with_time_zone(ShareGrants::CreatedAt)
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )
                     .col(
-                        timestamp(ShareGrants::UpdatedAt)
+                        timestamp_with_time_zone(ShareGrants::UpdatedAt)
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )

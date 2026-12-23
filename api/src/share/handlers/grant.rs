@@ -29,7 +29,7 @@ pub(crate) async fn issue_grant<ExtraConfig>(
     share: &share::Model,
     user_id: Uuid,
 ) -> Result<(), DbErr> {
-    let now = Utc::now().naive_utc();
+    let now = Utc::now();
 
     let existing = share_grant::Entity::find()
         .filter(share_grant::Column::ShareId.eq(share.id))
@@ -103,7 +103,7 @@ where
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    if !share.is_active(Utc::now().naive_utc()) {
+    if !share.is_active(Utc::now()) {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             "Share is no longer active",

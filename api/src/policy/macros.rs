@@ -159,7 +159,7 @@ mod tests {
     }
 
     fn someone() -> Model {
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
         Model {
             id: Uuid::new_v4(),
             email: "someone@example.com".to_string(),

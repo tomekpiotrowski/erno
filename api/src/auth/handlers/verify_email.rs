@@ -23,7 +23,7 @@ where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
     let token_hash = hash_token(&body.token);
-    let now = Utc::now().naive_utc();
+    let now = Utc::now();
 
     let token_row = user_token::Entity::find()
         .filter(user_token::Column::TokenHash.eq(&token_hash))
@@ -92,7 +92,7 @@ where
 #[cfg(test)]
 mod tests {
     use axum::Router;
-    use chrono::Utc;
+    use chrono::{TimeDelta, Utc};
     use sea_orm::{ActiveModelTrait, Set};
     use serde_json::json;
 
@@ -135,7 +135,7 @@ mod tests {
             user_id: Set(u.id),
             token_type: Set(UserTokenType::EmailVerification),
             token_hash: Set(hash_token("valid_token_for_verify")),
-            expires_at: Set((Utc::now() + chrono::Duration::hours(24)).naive_utc()),
+            expires_at: Set(Utc::now() + TimeDelta::hours(24)),
             ..Default::default()
         }
         .insert(&t.db)

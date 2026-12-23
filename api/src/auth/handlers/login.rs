@@ -83,6 +83,7 @@ where
 #[cfg(test)]
 mod tests {
     use axum::Router;
+    use chrono::Utc;
     use sea_orm::{ActiveModelTrait, Set};
     use serde_json::json;
 
@@ -110,7 +111,7 @@ mod tests {
         user::ActiveModel {
             email: Set("verified@example.com".to_string()),
             password_hash: Set(Some(hash_password("password123").unwrap())),
-            email_verified_at: Set(Some(chrono::Utc::now().naive_utc())),
+            email_verified_at: Set(Some(Utc::now())),
             ..Default::default()
         }
         .insert(&t.db)
@@ -134,7 +135,7 @@ mod tests {
         user::ActiveModel {
             email: Set("verified2@example.com".to_string()),
             password_hash: Set(Some(hash_password("password123").unwrap())),
-            email_verified_at: Set(Some(chrono::Utc::now().naive_utc())),
+            email_verified_at: Set(Some(Utc::now())),
             ..Default::default()
         }
         .insert(&t.db)

@@ -132,7 +132,7 @@ mod tests {
         user::ActiveModel {
             email: Set(email.to_string()),
             password_hash: Set(Some(hash_password(password).unwrap())),
-            email_verified_at: Set(Some(Utc::now().naive_utc())),
+            email_verified_at: Set(Some(Utc::now())),
             ..Default::default()
         }
         .insert(db)

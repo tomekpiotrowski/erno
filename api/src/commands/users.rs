@@ -84,7 +84,7 @@ pub async fn create_user(
     let user = user::ActiveModel {
         email: Set(email),
         password_hash: Set(Some(password_hash)),
-        email_verified_at: Set(Some(Utc::now().naive_utc())),
+        email_verified_at: Set(Some(Utc::now())),
         ..Default::default()
     }
     .insert(db)

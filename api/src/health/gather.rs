@@ -27,7 +27,7 @@ pub async fn gather(
         instance,
         release,
         environment,
-        reported_at: Utc::now().naive_utc(),
+        reported_at: Utc::now(),
         jobs: gather_jobs(db, job_timeout_seconds).await?,
         sync: gather_sync(db).await?,
         database: gather_database(db),
@@ -51,14 +51,14 @@ async fn gather_jobs(
                  count(*) FILTER (WHERE status = 'running')::bigint        AS running,
                  count(*) FILTER (
                      WHERE status = 'failed'
-                       AND updated_at >= (now() AT TIME ZONE 'utc') - interval '1 hour'
+                       AND updated_at >= now() - interval '1 hour'
                  )::bigint                                                 AS failed_last_hour,
                  count(*) FILTER (
                      WHERE status = 'running'
-                       AND updated_at < (now() AT TIME ZONE 'utc') - ($1::bigint || ' seconds')::interval
+                       AND updated_at < now() - ($1::bigint || ' seconds')::interval
                  )::bigint                                                 AS stuck_running,
                  EXTRACT(EPOCH FROM (
-                     (now() AT TIME ZONE 'utc') - min(created_at) FILTER (
+                     now() - min(created_at) FILTER (
                          WHERE status IN ('pending', 'pending_retry')
                      )
                  ))::bigint                                                AS oldest_pending_age
@@ -88,7 +88,7 @@ async fn gather_sync(db: &DatabaseConnection) -> Result<SyncHealth, DbErr> {
             DbBackend::Postgres,
             "SELECT
                  count(*)::bigint AS depth,
-                 EXTRACT(EPOCH FROM ((now() AT TIME ZONE 'utc') - min(created_at)))::bigint AS oldest_age
+                 EXTRACT(EPOCH FROM (now() - min(created_at)))::bigint AS oldest_age
              FROM sync_push_queue",
         ))
         .await?;

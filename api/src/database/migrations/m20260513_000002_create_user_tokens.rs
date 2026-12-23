@@ -1,7 +1,7 @@
 use sea_orm::{DbBackend, Schema};
 use sea_orm_migration::{
     prelude::*,
-    schema::{string, timestamp, uuid},
+    schema::{string, timestamp_with_time_zone, uuid},
 };
 
 use crate::database::models::user_token_type::UserTokenType;
@@ -34,9 +34,9 @@ impl MigrationTrait for Migration {
                             .not_null(),
                     )
                     .col(string(UserTokens::TokenHash).not_null())
-                    .col(timestamp(UserTokens::ExpiresAt).not_null())
+                    .col(timestamp_with_time_zone(UserTokens::ExpiresAt).not_null())
                     .col(
-                        timestamp(UserTokens::CreatedAt)
+                        timestamp_with_time_zone(UserTokens::CreatedAt)
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )

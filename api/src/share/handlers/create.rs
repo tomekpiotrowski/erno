@@ -1,5 +1,5 @@
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
-use chrono::{NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -28,7 +28,7 @@ pub struct CreateShareRequest {
     /// recipients are notified, no acceptance step.
     #[serde(default)]
     pub recipient_user_ids: Vec<Uuid>,
-    pub expires_at: Option<NaiveDateTime>,
+    pub expires_at: Option<DateTime<Utc>>,
     /// Reserved: only `read` is accepted in v1.
     pub permission: Option<SharePermission>,
 }
@@ -41,7 +41,7 @@ pub struct CreateShareResponse {
     pub entity_type: String,
     pub entity_id: Uuid,
     pub permission: SharePermission,
-    pub expires_at: Option<NaiveDateTime>,
+    pub expires_at: Option<DateTime<Utc>>,
     pub granted_user_ids: Vec<Uuid>,
 }
 
@@ -103,7 +103,7 @@ where
 
     let raw_token = req.link.then(|| generate_secure_token(SHARE_TOKEN_LENGTH));
 
-    let now = Utc::now().naive_utc();
+    let now = Utc::now();
     let share = share::ActiveModel {
         id: Set(Uuid::new_v4()),
         token_hash: Set(raw_token.as_deref().map(hash_token)),

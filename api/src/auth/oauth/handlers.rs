@@ -4,7 +4,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     Json,
 };
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::Deserialize;
 use serde_json::json;
@@ -252,7 +252,7 @@ where
 
     // One-time exchange code (short TTL).
     let raw = generate_secure_token(64);
-    let expires_at = Utc::now().naive_utc() + chrono::Duration::minutes(5);
+    let expires_at = Utc::now() + TimeDelta::minutes(5);
     let insert = user_token::ActiveModel {
         user_id: Set(user.id),
         token_type: Set(UserTokenType::OauthExchange),
@@ -318,7 +318,7 @@ where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
     let token_hash = hash_token(&body.code);
-    let now = Utc::now().naive_utc();
+    let now = Utc::now();
 
     let row = match user_token::Entity::find()
         .filter(user_token::Column::TokenHash.eq(&token_hash))

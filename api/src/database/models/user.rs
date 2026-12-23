@@ -1,4 +1,4 @@
-use chrono::NaiveDateTime;
+use chrono::{DateTime, Utc};
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
@@ -9,15 +9,15 @@ pub struct Model {
     pub email: String,
     /// Null for OAuth-only accounts that never set a password.
     pub password_hash: Option<String>,
-    pub email_verified_at: Option<NaiveDateTime>,
+    pub email_verified_at: Option<DateTime<Utc>>,
     pub token_version: i32,
     pub subscription_id: Option<Uuid>,
     pub subscription_type: Option<String>,
     pub subscription_plan: Option<String>,
     /// Last time the user made an authenticated request (throttled updates).
-    pub last_active_at: Option<NaiveDateTime>,
-    pub created_at: NaiveDateTime,
-    pub updated_at: NaiveDateTime,
+    pub last_active_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

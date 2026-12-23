@@ -3,7 +3,7 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use sea_orm::{
     ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
 };
@@ -133,7 +133,7 @@ async fn listen_loop(
 /// Delete `sync_push_queue` rows older than the multi-replica retention window.
 /// Idempotent across replicas.
 pub(crate) async fn prune_expired_queue_rows(db: &DatabaseConnection) -> Result<u64, DbErr> {
-    let cutoff = Utc::now().naive_utc() - chrono::Duration::seconds(QUEUE_RETENTION_SECS);
+    let cutoff = Utc::now() - TimeDelta::seconds(QUEUE_RETENTION_SECS);
     let res = SyncPushQueue::delete_many()
         .filter(sync_push_queue::Column::CreatedAt.lt(cutoff))
         .exec(db)
@@ -263,7 +263,7 @@ async fn drain_queue(
 #[cfg(test)]
 mod tests {
     use axum::Router;
-    use chrono::Utc;
+    use chrono::{DateTime, TimeDelta, Utc};
     use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, PaginatorTrait, Select, Set};
     use serde_json::{from_str, json, Value};
     use tokio::sync::mpsc::{channel, Receiver};
@@ -344,14 +344,14 @@ mod tests {
     }
 
     async fn queue_note(db: &DatabaseConnection, owner: Uuid, sync_seq: i64) {
-        queue_note_at(db, owner, sync_seq, Utc::now().naive_utc()).await;
+        queue_note_at(db, owner, sync_seq, Utc::now()).await;
     }
 
     async fn queue_note_at(
         db: &DatabaseConnection,
         owner: Uuid,
         sync_seq: i64,
-        created_at: chrono::NaiveDateTime,
+        created_at: DateTime<Utc>,
     ) {
         let id = Uuid::new_v4();
         ActiveModel {
@@ -501,8 +501,8 @@ mod tests {
     #[tokio::test]
     async fn prune_expired_removes_only_rows_past_retention() {
         let listening = listening().await;
-        let old = Utc::now().naive_utc() - chrono::Duration::seconds(300);
-        let fresh = Utc::now().naive_utc();
+        let old = Utc::now() - TimeDelta::seconds(300);
+        let fresh = Utc::now();
         queue_note_at(&listening.test.db, listening.owner.id, 1, old).await;
         queue_note_at(&listening.test.db, listening.owner.id, 2, fresh).await;
 

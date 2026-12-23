@@ -9,7 +9,7 @@ pub const SYNC_CLOCK_LOCK_KEY: i64 = 7_379_686_353_657_101;
 /// Call this in an entity migration's `up()` method after creating the table.
 /// Adds:
 /// - `sync_seq BIGINT NOT NULL DEFAULT 0` — updated atomically by the trigger
-/// - `deleted_at TIMESTAMP NULL` — set by `app.soft_delete()` for tombstones
+/// - `deleted_at TIMESTAMPTZ NULL` — set by `app.soft_delete()` for tombstones
 /// - An index on `sync_seq` for efficient delta queries
 /// - A `BEFORE INSERT OR UPDATE OR DELETE` trigger that:
 ///   - Acquires a transaction-scoped advisory lock (`pg_advisory_xact_lock`) so
@@ -42,8 +42,8 @@ pub async fn add_sync_columns(
 
     conn.execute_unprepared(&format!(
         "ALTER TABLE {table}
-           ADD COLUMN IF NOT EXISTS sync_seq   BIGINT    NOT NULL DEFAULT 0,
-           ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP NULL"
+           ADD COLUMN IF NOT EXISTS sync_seq   BIGINT      NOT NULL DEFAULT 0,
+           ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ NULL"
     ))
     .await?;
 

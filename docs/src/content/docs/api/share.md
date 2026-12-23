@@ -134,7 +134,7 @@ Router::new()
 
 | Method & path | Effect |
 |---|---|
-| `POST /shares` | Create a share: `{ entity_type, entity_id, link?, recipient_user_ids?, expires_at? }`. Returns the raw link token **once**. |
+| `POST /shares` | Create a share: `{ entity_type, entity_id, link?, recipient_user_ids?, expires_at? }`. `expires_at` is an RFC 3339 timestamp with a zone (`2026-12-31T23:00:00Z`); a timestamp without one is rejected. Returns the raw link token **once**. |
 | `GET /shares?entity_type=&entity_id=` | List own shares with grants (`has_link` flag; hashes never returned). |
 | `POST /shares/{id}/grants` | Add a recipient: `{ user_id }`. Active immediately. |
 | `DELETE /shares/{id}` | Revoke the whole share (link + all grants). |

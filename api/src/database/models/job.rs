@@ -1,6 +1,7 @@
 //! `SeaORM` Entity for job management
 
 use crate::database::models::job_status::JobStatus;
+use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::entity::prelude::*;
 use sea_orm::{ActiveValue, ConnectionTrait};
 use serde::Serialize;
@@ -10,14 +11,14 @@ use serde::Serialize;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
-    pub created_at: DateTime,
-    pub updated_at: DateTime,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
     pub r#type: String,
     #[sea_orm(column_type = "JsonBinary")]
     pub arguments: Json,
     pub status: JobStatus,
     pub retry_count: i32,
-    pub next_execution_at: Option<DateTime>,
+    pub next_execution_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -38,7 +39,7 @@ impl ActiveModelBehavior for ActiveModel {
     where
         C: ConnectionTrait,
     {
-        let now = chrono::Utc::now().naive_utc();
+        let now = Utc::now();
 
         if insert {
             if matches!(self.id, ActiveValue::NotSet) {
@@ -87,8 +88,8 @@ impl Model {
         )]
         let delay_seconds = base_delay_seconds as f64 * multiplier.powi(self.retry_count - 1);
         #[allow(clippy::cast_possible_truncation)]
-        let delay_duration = chrono::Duration::seconds(delay_seconds.round() as i64);
-        self.next_execution_at = Some(chrono::Utc::now().naive_utc() + delay_duration);
+        let delay_duration = TimeDelta::seconds(delay_seconds.round() as i64);
+        self.next_execution_at = Some(Utc::now() + delay_duration);
     }
 
     /// Mark the job as timed out and increment retry count
@@ -110,8 +111,8 @@ impl Model {
         )]
         let delay_seconds = base_delay_seconds as f64 * multiplier.powi(self.retry_count - 1);
         #[allow(clippy::cast_possible_truncation)]
-        let delay_duration = chrono::Duration::seconds(delay_seconds.round() as i64);
-        self.next_execution_at = Some(chrono::Utc::now().naive_utc() + delay_duration);
+        let delay_duration = TimeDelta::seconds(delay_seconds.round() as i64);
+        self.next_execution_at = Some(Utc::now() + delay_duration);
     }
 
     /// Check if job can be retried based on retry count
@@ -124,7 +125,7 @@ impl Model {
     #[must_use]
     pub fn is_ready_for_execution(&self) -> bool {
         self.next_execution_at
-            .is_none_or(|next_execution_at| chrono::Utc::now().naive_utc() >= next_execution_at)
+            .is_none_or(|next_execution_at| Utc::now() >= next_execution_at)
     }
 
     /// Reset job for retry attempt

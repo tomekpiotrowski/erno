@@ -1,6 +1,7 @@
 //! `SeaORM` Entity for job execution tracking
 
 use crate::database::models::job_result::JobResult;
+use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::entity::prelude::*;
 use sea_orm::{ActiveValue, ConnectionTrait};
 
@@ -11,11 +12,11 @@ pub struct Model {
     pub id: Uuid,
     pub job_id: Uuid,
     pub result: JobResult,
-    pub started_at: DateTime,
-    pub finished_at: DateTime,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
     pub execution_time_ms: i64,
     pub failure_reason: Option<String>,
-    pub created_at: DateTime,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -46,7 +47,7 @@ impl ActiveModelBehavior for ActiveModel {
             }
 
             if matches!(self.created_at, ActiveValue::NotSet) {
-                self.created_at = ActiveValue::Set(chrono::Utc::now().naive_utc());
+                self.created_at = ActiveValue::Set(Utc::now());
             }
         }
 
@@ -57,7 +58,7 @@ impl ActiveModelBehavior for ActiveModel {
 #[allow(dead_code)]
 impl Model {
     /// Calculate execution duration in milliseconds
-    pub const fn execution_duration(&self) -> chrono::Duration {
+    pub fn execution_duration(&self) -> TimeDelta {
         self.finished_at.signed_duration_since(self.started_at)
     }
 

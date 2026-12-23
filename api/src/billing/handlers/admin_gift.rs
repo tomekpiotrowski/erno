@@ -4,7 +4,7 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use sea_orm::{ActiveModelTrait, Set};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -47,8 +47,8 @@ pub async fn admin_gift<ExtraConfig: Clone + Send + Sync + 'static>(
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
-    let active_until = Utc::now().naive_utc() + chrono::Duration::days(req.duration_days as i64);
-    let now = Utc::now().naive_utc();
+    let active_until = Utc::now() + TimeDelta::days(req.duration_days as i64);
+    let now = Utc::now();
 
     let row = gift_subscription::ActiveModel {
         user_id: Set(req.user_id),

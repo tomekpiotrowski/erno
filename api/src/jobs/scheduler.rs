@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
 use std::{error::Error, str::FromStr, time::Duration};
 use tokio::{
@@ -120,10 +121,10 @@ async fn execute_next_scheduled_run(
     schedule: &cron::Schedule,
     db: &DatabaseConnection,
 ) -> Result<(), Box<dyn Error>> {
-    let now = chrono::Utc::now();
+    let now = Utc::now();
 
     // Get the next execution time
-    let Some(next_execution) = schedule.upcoming(chrono::Utc).take(1).next() else {
+    let Some(next_execution) = schedule.upcoming(Utc).take(1).next() else {
         error!(
             "❌ Could not determine next execution time for job '{}'",
             scheduled_job.name
@@ -147,10 +148,7 @@ async fn execute_next_scheduled_run(
 }
 
 /// Wait until the specified execution time
-async fn wait_until_execution_time(
-    next_execution: chrono::DateTime<chrono::Utc>,
-    now: chrono::DateTime<chrono::Utc>,
-) {
+async fn wait_until_execution_time(next_execution: DateTime<Utc>, now: DateTime<Utc>) {
     let sleep_duration = (next_execution - now).to_std().unwrap_or_default();
     if sleep_duration > Duration::ZERO {
         let tokio_instant = Instant::now() + sleep_duration;
@@ -163,7 +161,7 @@ async fn create_scheduled_job(
     scheduled_job: &ScheduledJob,
     db: &DatabaseConnection,
 ) -> Result<(), Box<dyn Error>> {
-    let now = chrono::Utc::now().naive_utc();
+    let now = Utc::now();
 
     let new_job = job::ActiveModel {
         r#type: Set(scheduled_job.job_name.to_string()),

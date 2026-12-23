@@ -1,3 +1,4 @@
+use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter,
@@ -463,7 +464,7 @@ async fn recover_stuck_jobs_for_pool(
     job_overrides: &HashMap<String, JobRetryOverrides>,
     db: &DatabaseConnection,
 ) -> Result<usize, DbErr> {
-    let now = chrono::Utc::now().naive_utc();
+    let now = Utc::now();
     let pool_timeout = worker_config.job_timeout.unwrap_or(defaults.job_timeout);
     let pool_max_retries = worker_config.max_retries.unwrap_or(defaults.max_retries);
 
@@ -484,7 +485,7 @@ async fn recover_stuck_jobs_for_pool(
             .unwrap_or_default();
         let effective_timeout = overrides.job_timeout.unwrap_or(pool_timeout);
         let stuck_threshold_seconds = effective_timeout.saturating_mul(2);
-        let cutoff_time = now - chrono::Duration::seconds(stuck_threshold_seconds.into());
+        let cutoff_time = now - TimeDelta::seconds(stuck_threshold_seconds.into());
         if candidate.updated_at > cutoff_time {
             continue;
         }
@@ -512,10 +513,8 @@ async fn recover_individual_stuck_job(
     max_retries: i32,
     db: &DatabaseConnection,
 ) -> Result<bool, DbErr> {
-    let running_duration = chrono::Utc::now()
-        .naive_utc()
-        .signed_duration_since(stuck_job.updated_at);
-    let now = chrono::Utc::now().naive_utc();
+    let running_duration = Utc::now().signed_duration_since(stuck_job.updated_at);
+    let now = Utc::now();
     let next_retry = stuck_job.retry_count.saturating_add(1);
     let next_status = if next_retry > max_retries {
         JobStatus::Failed
@@ -632,7 +631,7 @@ async fn run_cleanup_loop(
 }
 
 async fn cleanup_expired_user_tokens(db: &DatabaseConnection) -> Result<(), DbErr> {
-    let now = chrono::Utc::now().naive_utc();
+    let now = Utc::now();
     user_token::Entity::delete_many()
         .filter(user_token::Column::ExpiresAt.lt(now))
         .exec(db)
@@ -642,7 +641,7 @@ async fn cleanup_expired_user_tokens(db: &DatabaseConnection) -> Result<(), DbEr
 
 async fn cleanup_old_emails(retention_days: u64, db: &DatabaseConnection) -> Result<(), DbErr> {
     let days = i64::try_from(retention_days).unwrap_or(30).max(1);
-    let cutoff = chrono::Utc::now().naive_utc() - chrono::Duration::days(days);
+    let cutoff = Utc::now() - TimeDelta::days(days);
     email_message::Entity::delete_many()
         .filter(email_message::Column::CreatedAt.lt(cutoff))
         .exec(db)
@@ -652,18 +651,18 @@ async fn cleanup_old_emails(retention_days: u64, db: &DatabaseConnection) -> Res
 
 /// Clean up old completed and failed jobs along with their executions
 async fn cleanup_old_jobs(config: &CleanupConfig, db: &DatabaseConnection) -> Result<(), DbErr> {
-    let now = chrono::Utc::now().naive_utc();
+    let now = Utc::now();
 
     // Calculate cutoff times
     let completed_cutoff = now
-        - chrono::Duration::seconds(
+        - TimeDelta::seconds(
             config
                 .completed_retention_seconds
                 .try_into()
                 .unwrap_or(7200),
         );
     let failed_cutoff = now
-        - chrono::Duration::seconds(
+        - TimeDelta::seconds(
             config
                 .failed_retention_seconds
                 .try_into()
@@ -689,7 +688,7 @@ async fn cleanup_old_jobs(config: &CleanupConfig, db: &DatabaseConnection) -> Re
 async fn cleanup_jobs_by_status(
     db: &DatabaseConnection,
     statuses: &[JobStatus],
-    cutoff_time: chrono::NaiveDateTime,
+    cutoff_time: DateTime<Utc>,
     batch_size: usize,
 ) -> Result<(), DbErr> {
     loop {

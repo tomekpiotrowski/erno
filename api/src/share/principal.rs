@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sea_orm::{
     ColumnTrait, DatabaseConnection, DbErr, EntityTrait, JoinType, QueryFilter, QuerySelect,
     RelationTrait,
@@ -21,12 +21,12 @@ pub struct ActiveShare {
     pub entity_type: String,
     pub entity_id: Uuid,
     pub permission: SharePermission,
-    pub expires_at: Option<chrono::NaiveDateTime>,
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 impl ActiveShare {
     #[must_use]
-    pub fn is_expired(&self, now: chrono::NaiveDateTime) -> bool {
+    pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
         self.expires_at.is_some_and(|exp| exp <= now)
     }
 }
@@ -69,7 +69,7 @@ impl Principal {
     /// the shared entity itself and for implied children (e.g. a comment policy
     /// checks `comment.post_id` against `shared_ids("posts")`).
     pub fn shared_ids(&self, entity_type: &str) -> Vec<Uuid> {
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
         self.shares
             .iter()
             .filter(|s| s.entity_type == entity_type && !s.is_expired(now))
@@ -79,7 +79,7 @@ impl Principal {
 
     /// Whether this principal holds an active share for the given share ID.
     pub fn has_share(&self, share_id: Uuid) -> bool {
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
         self.shares
             .iter()
             .any(|s| s.id == share_id && !s.is_expired(now))
@@ -105,7 +105,7 @@ pub async fn resolve_share_token(
     db: &DatabaseConnection,
     raw_token: &str,
 ) -> Result<Option<ActiveShare>, DbErr> {
-    let now = Utc::now().naive_utc();
+    let now = Utc::now();
     let found = share::Entity::find()
         .filter(share::Column::TokenHash.eq(hash_token(raw_token)))
         .one(db)
@@ -127,7 +127,7 @@ pub async fn resolve_principal(
     user: Option<user::Model>,
     raw_tokens: &[String],
 ) -> Result<Principal, DbErr> {
-    let now = Utc::now().naive_utc();
+    let now = Utc::now();
     let mut shares: Vec<ActiveShare> = vec![];
 
     if !raw_tokens.is_empty() {

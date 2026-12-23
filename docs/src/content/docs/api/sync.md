@@ -33,7 +33,7 @@ async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
 }
 ```
 
-This adds `sync_seq BIGINT NOT NULL DEFAULT 0`, `deleted_at TIMESTAMP NULL`, an index on `sync_seq`, and a `BEFORE INSERT OR UPDATE OR DELETE` trigger that stamps each change with a monotonic sequence value.
+This adds `sync_seq BIGINT NOT NULL DEFAULT 0`, `deleted_at TIMESTAMPTZ NULL`, an index on `sync_seq`, and a `BEFORE INSERT OR UPDATE OR DELETE` trigger that stamps each change with a monotonic sequence value.
 
 To reverse in `down()`:
 

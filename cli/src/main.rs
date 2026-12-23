@@ -3,6 +3,7 @@ mod commands;
 mod global_config;
 mod ng;
 mod postgres;
+mod run_database;
 mod ui;
 mod version;
 

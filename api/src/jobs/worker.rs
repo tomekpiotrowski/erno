@@ -1,4 +1,4 @@
-use chrono::NaiveDateTime;
+use chrono::{DateTime, TimeDelta, Utc};
 use futures_util::FutureExt;
 use sea_orm::sea_query::{Expr, LockBehavior, LockType};
 use sea_orm::{
@@ -158,10 +158,7 @@ where
         .next_execution_at
         .unwrap_or(job_model.created_at)
         .max(job_model.created_at);
-    let queue_wait = (chrono::Utc::now().naive_utc() - runnable_at)
-        .num_milliseconds()
-        .max(0) as f64
-        / 1000.0;
+    let queue_wait = (Utc::now() - runnable_at).num_milliseconds().max(0) as f64 / 1000.0;
     metrics::histogram!("erno_jobs_queue_wait_seconds",
         "job_type" => job_model.r#type.clone(),
     )
@@ -295,7 +292,7 @@ async fn claim_oldest_viable_job(
     db: &DatabaseConnection,
 ) -> Result<Option<job::Model>, DbErr> {
     let txn = db.begin().await?;
-    let now = chrono::Utc::now().naive_utc();
+    let now = Utc::now();
 
     // Query for all viable jobs (pending jobs that are ready for execution).
     // Jobs that exhaust their retries are marked `Failed` (terminal) by the
@@ -341,7 +338,7 @@ async fn update_job_after_execution(
     db: &DatabaseConnection,
     worker_instance_name: &str,
 ) -> Result<bool, DbErr> {
-    let now = chrono::Utc::now().naive_utc();
+    let now = Utc::now();
     #[allow(clippy::cast_possible_truncation)]
     let execution_time_ms = execution_duration.as_millis() as i64;
 
@@ -354,7 +351,7 @@ async fn update_job_after_execution(
             JobResult::Failed(_) => JobResultEnum::Failed,
             JobResult::TimedOut => JobResultEnum::TimedOut,
         }),
-        started_at: sea_orm::Set(now - chrono::Duration::milliseconds(execution_time_ms)),
+        started_at: sea_orm::Set(now - TimeDelta::milliseconds(execution_time_ms)),
         finished_at: sea_orm::Set(now),
         execution_time_ms: sea_orm::Set(execution_time_ms),
         failure_reason: sea_orm::Set(match execution_result {
@@ -445,7 +442,7 @@ async fn handle_job_failure<C: ConnectionTrait>(
     db: &C,
     worker_instance_name: &str,
     execution_duration: Duration,
-    now: NaiveDateTime,
+    now: DateTime<Utc>,
 ) -> Result<(bool, bool), DbErr> {
     let should_retry = match result {
         JobResult::Failed(JobError::FailPermanently(_)) => false,
@@ -498,9 +495,9 @@ async fn handle_job_failure<C: ConnectionTrait>(
 
 async fn update_job_for_retry<C: ConnectionTrait>(
     job_model: &job::Model,
-    next_execution_at: NaiveDateTime,
+    next_execution_at: DateTime<Utc>,
     retry_count: i32,
-    now: NaiveDateTime,
+    now: DateTime<Utc>,
     db: &C,
 ) -> Result<bool, DbErr> {
     let res = JobEntity::update_many()
@@ -522,7 +519,7 @@ async fn update_job_for_retry<C: ConnectionTrait>(
 async fn update_job_as_permanently_failed<C: ConnectionTrait>(
     job_model: &job::Model,
     result: &JobResult,
-    now: NaiveDateTime,
+    now: DateTime<Utc>,
     db: &C,
 ) -> Result<bool, DbErr> {
     let status = match result {
@@ -540,14 +537,14 @@ async fn update_job_as_permanently_failed<C: ConnectionTrait>(
     Ok(res.rows_affected > 0)
 }
 
-fn calculate_next_retry_time(retry_count: i32, resolved: &ResolvedRetryConfig) -> NaiveDateTime {
+fn calculate_next_retry_time(retry_count: i32, resolved: &ResolvedRetryConfig) -> DateTime<Utc> {
     let exp = u32::try_from(retry_count.max(0)).unwrap_or(0).min(30);
     let factor = resolved.retry_backoff_multiplier.saturating_pow(exp);
     let delay_seconds = resolved
         .base_retry_delay_seconds
         .saturating_mul(factor)
         .min(MAX_RETRY_DELAY_SECS);
-    chrono::Utc::now().naive_utc() + chrono::Duration::seconds(delay_seconds as i64)
+    Utc::now() + TimeDelta::seconds(delay_seconds as i64)
 }
 
 // Execution is provided by the application via the `executor` function parameter.
@@ -633,7 +630,7 @@ mod tests {
             base_retry_delay_seconds: 10,
             retry_backoff_multiplier: 2,
         };
-        let now = chrono::Utc::now().naive_utc();
+        let now = Utc::now();
         // delay = base * multiplier^retry_count
         let t0 = calculate_next_retry_time(0, &resolved); // 10 * 2^0 = 10s
         let t2 = calculate_next_retry_time(2, &resolved); // 10 * 2^2 = 40s

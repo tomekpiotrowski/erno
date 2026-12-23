@@ -82,7 +82,7 @@ pub async fn send_html_email_with_meta<ExtraConfig>(
         subject: subject.to_string(),
         body_html: Some(body.clone()),
         body_text: None,
-        created_at: chrono::Utc::now(),
+        created_at: Utc::now(),
     });
 
     let email = Message::builder()
@@ -157,7 +157,7 @@ pub async fn send_multipart_email_with_meta<ExtraConfig>(
         subject: subject.to_string(),
         body_html: Some(html_body.clone()),
         body_text: Some(text_body.clone()),
-        created_at: chrono::Utc::now(),
+        created_at: Utc::now(),
     });
 
     let email = Message::builder()
@@ -204,7 +204,7 @@ async fn persist_email_message<ExtraConfig>(
     meta: &EmailMeta,
     send_result: &Result<(), EmailError>,
 ) {
-    let now = Utc::now().naive_utc();
+    let now = Utc::now();
     let (status, error, sent_at) = match send_result {
         Ok(()) => ("sent", None, Some(now)),
         Err(e) => ("failed", Some(e.to_string()), None),

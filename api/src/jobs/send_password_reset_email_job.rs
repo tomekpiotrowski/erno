@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -37,14 +37,14 @@ impl<ExtraConfig: Clone + Send + Sync + 'static> Job<ExtraConfig>
             .await
             .map_err(|e| JobError::TryAgainLater(e.to_string()))?;
 
-        let expires_at = Utc::now()
-            + chrono::Duration::hours(app.config.auth.one_time_token_expiry_hours as i64);
+        let expires_at =
+            Utc::now() + TimeDelta::hours(app.config.auth.one_time_token_expiry_hours as i64);
 
         user_token::ActiveModel {
             user_id: Set(args.user_id),
             token_type: Set(UserTokenType::PasswordReset),
             token_hash: Set(hash_token(&args.raw_token)),
-            expires_at: Set(expires_at.naive_utc()),
+            expires_at: Set(expires_at),
             ..Default::default()
         }
         .insert(&app.db)

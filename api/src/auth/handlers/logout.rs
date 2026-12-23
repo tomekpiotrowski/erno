@@ -65,7 +65,7 @@ where
 #[cfg(test)]
 mod tests {
     use axum::Router;
-    use chrono::Utc;
+    use chrono::{TimeDelta, Utc};
     use sea_orm::{ActiveModelTrait, Set};
     use serde_json::json;
 
@@ -99,7 +99,7 @@ mod tests {
         let u = user::ActiveModel {
             email: Set("logout@example.com".to_string()),
             password_hash: Set(Some(hash_password("password123").unwrap())),
-            email_verified_at: Set(Some(Utc::now().naive_utc())),
+            email_verified_at: Set(Some(Utc::now())),
             ..Default::default()
         }
         .insert(&t.db)
@@ -130,7 +130,7 @@ mod tests {
         let u = user::ActiveModel {
             email: Set("logout_refresh@example.com".to_string()),
             password_hash: Set(Some(hash_password("password123").unwrap())),
-            email_verified_at: Set(Some(Utc::now().naive_utc())),
+            email_verified_at: Set(Some(Utc::now())),
             ..Default::default()
         }
         .insert(&t.db)
@@ -141,7 +141,7 @@ mod tests {
             user_id: Set(u.id),
             token_type: Set(UserTokenType::RefreshToken),
             token_hash: Set(hash_token("my_refresh_token")),
-            expires_at: Set((Utc::now() + chrono::Duration::days(30)).naive_utc()),
+            expires_at: Set(Utc::now() + TimeDelta::days(30)),
             ..Default::default()
         }
         .insert(&t.db)
@@ -180,7 +180,7 @@ mod tests {
         let u = user::ActiveModel {
             email: Set("reset_invalidates@example.com".to_string()),
             password_hash: Set(Some(hash_password("old_password").unwrap())),
-            email_verified_at: Set(Some(Utc::now().naive_utc())),
+            email_verified_at: Set(Some(Utc::now())),
             ..Default::default()
         }
         .insert(&t.db)
@@ -204,7 +204,7 @@ mod tests {
             user_id: Set(u.id),
             token_type: Set(UserTokenType::PasswordReset),
             token_hash: Set(hash_token("reset_token_abc")),
-            expires_at: Set((Utc::now() + chrono::Duration::hours(1)).naive_utc()),
+            expires_at: Set(Utc::now() + TimeDelta::hours(1)),
             ..Default::default()
         }
         .insert(&t.db)

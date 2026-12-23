@@ -31,7 +31,7 @@ impl<ExtraConfig: Clone + Send + Sync + 'static> Job<ExtraConfig>
 pub(crate) async fn expire_trial_and_gift_subscriptions(
     db: &DatabaseConnection,
 ) -> Result<(), sea_orm::DbErr> {
-    let now = Utc::now().naive_utc();
+    let now = Utc::now();
 
     // Clear cached trial subscriptions whose window has elapsed, in a single set-based update.
     db.execute(Statement::from_sql_and_values(

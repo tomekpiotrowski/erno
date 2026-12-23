@@ -107,7 +107,7 @@ impl FileStorage {
 
         self.upload_raw(&key, data, content_type).await?;
 
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
         let active = file::ActiveModel {
             id: Set(id),
             key: Set(key.clone()),
@@ -137,7 +137,7 @@ impl FileStorage {
         record_type: impl Into<String>,
         record_id: Uuid,
     ) -> Result<file_attachment::Model, StorageError> {
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
         let active = file_attachment::ActiveModel {
             id: Set(Uuid::new_v4()),
             name: Set(name.into()),

@@ -45,13 +45,13 @@ impl MigrationTrait for Migration {
                     .col(ColumnDef::new(OauthIdentities::Email).string().null())
                     .col(
                         ColumnDef::new(OauthIdentities::CreatedAt)
-                            .timestamp()
+                            .timestamp_with_time_zone()
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )
                     .col(
                         ColumnDef::new(OauthIdentities::UpdatedAt)
-                            .timestamp()
+                            .timestamp_with_time_zone()
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )

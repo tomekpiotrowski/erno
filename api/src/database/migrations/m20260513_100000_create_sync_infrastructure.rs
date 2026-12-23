@@ -1,6 +1,6 @@
 use sea_orm_migration::{
     prelude::*,
-    schema::{json_binary, string, timestamp, uuid},
+    schema::{json_binary, string, timestamp_with_time_zone, uuid},
 };
 
 #[derive(DeriveMigrationName)]
@@ -40,7 +40,7 @@ impl MigrationTrait for Migration {
                     // NULL user_id = broadcast to all connected users
                     .col(ColumnDef::new(SyncPushQueue::UserId).uuid())
                     .col(
-                        timestamp(SyncPushQueue::CreatedAt)
+                        timestamp_with_time_zone(SyncPushQueue::CreatedAt)
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )

@@ -74,7 +74,7 @@ where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
     let token_hash = hash_token(&body.token);
-    let now = Utc::now().naive_utc();
+    let now = Utc::now();
 
     let token_row = user_token::Entity::find()
         .filter(user_token::Column::TokenHash.eq(&token_hash))
@@ -203,7 +203,7 @@ where
 #[cfg(test)]
 mod tests {
     use axum::Router;
-    use chrono::Utc;
+    use chrono::{TimeDelta, Utc};
     use sea_orm::{ActiveModelTrait, Set};
     use serde_json::json;
 
@@ -247,7 +247,7 @@ mod tests {
         user::ActiveModel {
             email: Set("reset_request@example.com".to_string()),
             password_hash: Set(Some(hash_password("old_password").unwrap())),
-            email_verified_at: Set(Some(Utc::now().naive_utc())),
+            email_verified_at: Set(Some(Utc::now())),
             ..Default::default()
         }
         .insert(&t.db)
@@ -273,7 +273,7 @@ mod tests {
         let u = user::ActiveModel {
             email: Set("reset_confirm@example.com".to_string()),
             password_hash: Set(Some(hash_password("old_password").unwrap())),
-            email_verified_at: Set(Some(Utc::now().naive_utc())),
+            email_verified_at: Set(Some(Utc::now())),
             ..Default::default()
         }
         .insert(&t.db)
@@ -284,7 +284,7 @@ mod tests {
             user_id: Set(u.id),
             token_type: Set(UserTokenType::PasswordReset),
             token_hash: Set(hash_token("valid_reset_token")),
-            expires_at: Set((Utc::now() + chrono::Duration::hours(24)).naive_utc()),
+            expires_at: Set(Utc::now() + TimeDelta::hours(24)),
             ..Default::default()
         }
         .insert(&t.db)

@@ -9,6 +9,7 @@ use crate::commands::packages::{
     SelectionArgs,
 };
 use crate::global_config::GlobalConfig;
+use crate::run_database;
 use crate::ui;
 
 fn unquote(v: &str) -> Result<String, String> {
@@ -40,8 +41,18 @@ pub async fn handle_test(args: SelectionArgs) -> ui::Cmd {
         ensure_test_database(&config).await?;
     }
 
+    // The end-to-end API gets a database of its own for this run, so a second
+    // run at the same time can't take its jobs or its emails.
+    let e2e_database = if selected.iter().any(|p| p.is_e2e()) {
+        e2e_run_database(&root).await
+    } else {
+        None
+    };
+    let e2e_url = e2e_database.as_ref().map(|db| db.url.clone());
+
     // The e2e package is not a plain command: it allocates ports, boots the API,
     // and tears it down again. Everything else runs its declared steps.
+    let mut e2e_passed = None;
     let ok = run_phase(
         &root,
         &selected,
@@ -53,9 +64,14 @@ pub async fn handle_test(args: SelectionArgs) -> ui::Cmd {
                 return None;
             }
             ui::section(ui::icon::TEST, &package.name);
-            Some(run_e2e(&root, &args.rest))
+            let passed = run_e2e(&root, e2e_url.as_deref(), &args.rest);
+            e2e_passed = Some(passed);
+            Some(passed)
         },
     );
+    if let Some(database) = e2e_database {
+        finish_e2e_database(&database, e2e_passed).await;
+    }
     if ok {
         Ok(())
     } else {
@@ -64,7 +80,69 @@ pub async fn handle_test(args: SelectionArgs) -> ui::Cmd {
     }
 }
 
-fn run_e2e(root: &Path, rest: &[String]) -> bool {
+/// A database made for one end-to-end run.
+struct RunDatabase {
+    admin_url: String,
+    name: String,
+    url: String,
+}
+
+/// Create this run's end-to-end database, or `None` to use the plain one.
+///
+/// Needs the admin role from `~/.erno/config.toml`, like everything else that
+/// creates databases here. Without it, or when creating fails, the API boots
+/// against the database in `api/config/test.toml` as it always did.
+async fn e2e_run_database(root: &Path) -> Option<RunDatabase> {
+    let config = test_config_path(root, "api");
+    let base_url = test_database_url(&config)?;
+    let base = database_name(&base_url)?;
+    let admin_url = run_database::admin_url()?;
+    let Some(owner) = database_user(&base_url) else {
+        ui::warn(format!(
+            "e2e: using the shared test database {base}, because its address names no role"
+        ));
+        return None;
+    };
+    match run_database::create_run_database(
+        &admin_url,
+        &base_url,
+        &base,
+        &owner,
+        &run_database::host_name(),
+        std::process::id(),
+    )
+    .await
+    {
+        Ok((name, url)) => Some(RunDatabase {
+            admin_url,
+            name,
+            url,
+        }),
+        Err(e) => {
+            ui::warn(format!(
+                "e2e: using the shared test database {base}, because a fresh one failed: {e}"
+            ));
+            None
+        }
+    }
+}
+
+/// Keep the run's database to look at after a failing run; drop it otherwise,
+/// including when the run never started.
+async fn finish_e2e_database(database: &RunDatabase, passed: Option<bool>) {
+    if passed != Some(false) {
+        if let Ok(admin) = run_database::connect(&database.admin_url).await {
+            let _ = run_database::drop_database(&admin, &database.name).await;
+        }
+    } else {
+        ui::detail(format!(
+            "kept test database {} to look at; the next test run drops it",
+            database.name
+        ));
+    }
+}
+
+fn run_e2e(root: &Path, database_url: Option<&str>, rest: &[String]) -> bool {
     let api_port = match free_port() {
         Ok(p) => p,
         Err(e) => {
@@ -95,7 +173,9 @@ fn run_e2e(root: &Path, rest: &[String]) -> bool {
         return false;
     }
 
-    let mut api = match e2e_api_run_cmd(&api_dir, api_port, &api_url, &app_url, &cors).spawn() {
+    let mut api = match e2e_api_run_cmd(&api_dir, api_port, &api_url, &app_url, &cors, database_url)
+        .spawn()
+    {
         Ok(c) => c,
         Err(e) => {
             ui::prefixed(
@@ -220,12 +300,16 @@ fn e2e_api_build_cmd(api_dir: &Path) -> Command {
 }
 
 /// Incremental `cargo run` after `e2e_api_build_cmd`.
+///
+/// `database_url` is the run's own database; `None` keeps the one in
+/// `config/test.toml`.
 fn e2e_api_run_cmd(
     api_dir: &Path,
     api_port: u16,
     api_url: &str,
     app_url: &str,
     cors: &str,
+    database_url: Option<&str>,
 ) -> Command {
     let mut cmd = Command::new("cargo");
     cmd.arg("run")
@@ -238,6 +322,9 @@ fn e2e_api_run_cmd(
         .env("ERNO_DEV_CORS_ORIGINS", cors)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(url) = database_url {
+        cmd.env("APP__DATABASE__URL", url);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -329,7 +416,7 @@ fn database_name(url: &str) -> Option<String> {
 
 fn database_user(url: &str) -> Option<String> {
     let rest = url.split("://").nth(1)?;
-    let creds = rest.split('@').next()?;
+    let creds = rest.split_once('@')?.0;
     let user = creds.split(':').next()?.trim();
     if user.is_empty() {
         None
@@ -450,6 +537,8 @@ async fn grant_public_schema(admin_url: &str, db: &str, user: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use super::*;
 
     #[test]
@@ -462,6 +551,7 @@ mod tests {
             "http://127.0.0.1:3001",
             "http://127.0.0.1:4200",
             "",
+            None,
         );
         let build_dbg = format!("{build:?}");
         let run_dbg = format!("{run:?}");
@@ -484,12 +574,41 @@ mod tests {
     }
 
     #[test]
+    fn e2e_api_runs_on_the_run_database_when_there_is_one() {
+        let api = Path::new("/tmp/acme/api");
+        let url = "postgres://u:p@localhost/acme_test_run_7";
+        let own = e2e_api_run_cmd(api, 3001, "a", "b", "", Some(url));
+        let database = own
+            .get_envs()
+            .find(|(key, _)| *key == "APP__DATABASE__URL")
+            .and_then(|(_, value)| value);
+        assert_eq!(database, Some(OsStr::new(url)));
+
+        let shared = e2e_api_run_cmd(api, 3001, "a", "b", "", None);
+        assert!(
+            shared
+                .get_envs()
+                .all(|(key, _)| key != "APP__DATABASE__URL"),
+            "without a run database the API keeps config/test.toml"
+        );
+    }
+
+    #[test]
     fn free_port_is_nonzero_and_two_calls_differ() {
         let a = free_port().expect("first free port");
         let b = free_port().expect("second free port");
         assert_ne!(a, 0);
         assert_ne!(b, 0);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn an_address_without_credentials_names_no_role() {
+        assert_eq!(database_user("postgres://localhost/app_test"), None);
+        assert_eq!(
+            database_user("postgres://localhost/app_test?user=app"),
+            None
+        );
     }
 
     #[test]

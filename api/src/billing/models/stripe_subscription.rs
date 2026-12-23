@@ -1,4 +1,4 @@
-use chrono::NaiveDateTime;
+use chrono::{DateTime, Utc};
 use sea_orm::entity::prelude::*;
 
 use super::subscription_status::SubscriptionStatus;
@@ -13,11 +13,11 @@ pub struct Model {
     pub stripe_subscription_id: String,
     pub plan: String,
     pub status: SubscriptionStatus,
-    pub current_period_start: NaiveDateTime,
-    pub current_period_end: NaiveDateTime,
+    pub current_period_start: DateTime<Utc>,
+    pub current_period_end: DateTime<Utc>,
     pub cancel_at_period_end: bool,
-    pub created_at: NaiveDateTime,
-    pub updated_at: NaiveDateTime,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

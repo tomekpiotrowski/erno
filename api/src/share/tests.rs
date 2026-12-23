@@ -1,5 +1,5 @@
 use axum::{routing::get, Router};
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, Set,
 };
@@ -31,7 +31,7 @@ use crate::{
 // ---------------------------------------------------------------------------
 
 mod note {
-    use chrono::NaiveDateTime;
+    use chrono::{DateTime, Utc};
     use sea_orm::entity::prelude::*;
     use serde::{Deserialize, Serialize};
 
@@ -43,7 +43,7 @@ mod note {
         pub user_id: Uuid,
         pub body: String,
         pub sync_seq: i64,
-        pub deleted_at: Option<NaiveDateTime>,
+        pub deleted_at: Option<DateTime<Utc>>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -53,7 +53,7 @@ mod note {
 }
 
 mod note_comment {
-    use chrono::NaiveDateTime;
+    use chrono::{DateTime, Utc};
     use sea_orm::entity::prelude::*;
     use serde::{Deserialize, Serialize};
 
@@ -66,7 +66,7 @@ mod note_comment {
         pub user_id: Uuid,
         pub body: String,
         pub sync_seq: i64,
-        pub deleted_at: Option<NaiveDateTime>,
+        pub deleted_at: Option<DateTime<Utc>>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -216,7 +216,7 @@ async fn setup() -> TestUtils {
             user_id UUID NOT NULL,
             body TEXT NOT NULL,
             sync_seq BIGINT NOT NULL DEFAULT 0,
-            deleted_at TIMESTAMP NULL
+            deleted_at TIMESTAMPTZ NULL
         );
         CREATE TABLE share_test_comments (
             id UUID PRIMARY KEY,
@@ -224,7 +224,7 @@ async fn setup() -> TestUtils {
             user_id UUID NOT NULL,
             body TEXT NOT NULL,
             sync_seq BIGINT NOT NULL DEFAULT 0,
-            deleted_at TIMESTAMP NULL
+            deleted_at TIMESTAMPTZ NULL
         );",
     )
     .await
@@ -236,7 +236,7 @@ async fn create_user(db: &sea_orm::DatabaseConnection, label: &str) -> user::Mod
     user::ActiveModel {
         email: Set(format!("{label}-{}@example.com", Uuid::new_v4())),
         password_hash: Set(Some(hash_password("password123").unwrap())),
-        email_verified_at: Set(Some(Utc::now().naive_utc())),
+        email_verified_at: Set(Some(Utc::now())),
         ..Default::default()
     }
     .insert(db)
@@ -365,13 +365,13 @@ async fn resolve_share_token_rejects_expired_and_revoked() {
     let expired =
         create_share_row(&t.db, &owner, "share_test_notes", note.id, Some("tok-exp")).await;
     let mut active: share::ActiveModel = expired.into();
-    active.expires_at = Set(Some((Utc::now() - chrono::Duration::hours(1)).naive_utc()));
+    active.expires_at = Set(Some(Utc::now() - TimeDelta::hours(1)));
     active.update(&t.db).await.unwrap();
 
     let revoked =
         create_share_row(&t.db, &owner, "share_test_notes", note.id, Some("tok-rev")).await;
     let mut active: share::ActiveModel = revoked.into();
-    active.revoked_at = Set(Some(Utc::now().naive_utc()));
+    active.revoked_at = Set(Some(Utc::now()));
     active.update(&t.db).await.unwrap();
 
     assert!(resolve_share_token(&t.db, "tok-exp")
@@ -408,7 +408,7 @@ async fn resolve_principal_loads_account_grants() {
         .unwrap()
         .unwrap();
     let mut active: share_grant::ActiveModel = grant.into();
-    active.revoked_at = Set(Some(Utc::now().naive_utc()));
+    active.revoked_at = Set(Some(Utc::now()));
     active.update(&t.db).await.unwrap();
 
     let principal = resolve_principal(&t.db, Some(recipient), &[])
@@ -600,7 +600,7 @@ async fn delta_revoked_share_returns_nothing() {
     .await;
 
     let mut active: share::ActiveModel = share.into();
-    active.revoked_at = Set(Some(Utc::now().naive_utc()));
+    active.revoked_at = Set(Some(Utc::now()));
     active.update(&t.db).await.unwrap();
 
     let response = t

@@ -206,6 +206,7 @@ mod rate_limit_action_tests {
 mod dev_inbox_tests {
     use axum::Router;
     use axum_test::TestServer;
+    use chrono::Utc;
 
     use super::{expose_dev_inbox, router};
     use crate::app::App;
@@ -258,7 +259,7 @@ mod dev_inbox_tests {
                     .to_string(),
             ),
             body_text: None,
-            created_at: chrono::Utc::now(),
+            created_at: Utc::now(),
         });
 
         let preview = t.server.get(&format!("/dev/emails/{id}/preview")).await;
@@ -291,7 +292,7 @@ mod dev_inbox_tests {
             subject: "Plain".to_string(),
             body_html: None,
             body_text: Some("line one\nline two".to_string()),
-            created_at: chrono::Utc::now(),
+            created_at: Utc::now(),
         });
 
         let body = t.server.get(&format!("/dev/emails/{id}/body")).await;
@@ -382,7 +383,7 @@ mod dev_inbox_tests {
         };
 
         let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
-        let now = chrono::Utc::now().naive_utc();
+        let now = Utc::now();
         let inserted = job::ActiveModel {
             r#type: Set("charge_pending_orders".to_string()),
             arguments: Set(json!({ "order_id": 1 })),

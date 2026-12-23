@@ -1,6 +1,9 @@
 use sea_orm_migration::{
     prelude::*,
-    schema::{string, string_null, timestamp, timestamp_null, uuid, uuid_null},
+    schema::{
+        string, string_null, timestamp_with_time_zone, timestamp_with_time_zone_null, uuid,
+        uuid_null,
+    },
 };
 
 #[derive(DeriveMigrationName)]
@@ -27,9 +30,9 @@ impl MigrationTrait for Migration {
                     .col(uuid_null(EmailMessages::JobId))
                     .col(string(EmailMessages::Status).not_null())
                     .col(string_null(EmailMessages::Error))
-                    .col(timestamp_null(EmailMessages::SentAt))
+                    .col(timestamp_with_time_zone_null(EmailMessages::SentAt))
                     .col(
-                        timestamp(EmailMessages::CreatedAt)
+                        timestamp_with_time_zone(EmailMessages::CreatedAt)
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )

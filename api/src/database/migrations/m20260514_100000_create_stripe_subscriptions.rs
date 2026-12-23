@@ -1,7 +1,7 @@
 use sea_orm::{DbBackend, Schema};
 use sea_orm_migration::{
     prelude::*,
-    schema::{boolean, string, timestamp, uuid},
+    schema::{boolean, string, timestamp_with_time_zone, uuid},
 };
 
 use crate::billing::models::subscription_status::SubscriptionStatus;
@@ -40,20 +40,23 @@ impl MigrationTrait for Migration {
                             .custom(Alias::new("subscription_status"))
                             .not_null(),
                     )
-                    .col(timestamp(StripeSubscriptions::CurrentPeriodStart).not_null())
-                    .col(timestamp(StripeSubscriptions::CurrentPeriodEnd).not_null())
+                    .col(
+                        timestamp_with_time_zone(StripeSubscriptions::CurrentPeriodStart)
+                            .not_null(),
+                    )
+                    .col(timestamp_with_time_zone(StripeSubscriptions::CurrentPeriodEnd).not_null())
                     .col(
                         boolean(StripeSubscriptions::CancelAtPeriodEnd)
                             .not_null()
                             .default(false),
                     )
                     .col(
-                        timestamp(StripeSubscriptions::CreatedAt)
+                        timestamp_with_time_zone(StripeSubscriptions::CreatedAt)
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )
                     .col(
-                        timestamp(StripeSubscriptions::UpdatedAt)
+                        timestamp_with_time_zone(StripeSubscriptions::UpdatedAt)
                             .not_null()
                             .default(Expr::cust("CURRENT_TIMESTAMP")),
                     )

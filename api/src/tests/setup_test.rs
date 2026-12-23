@@ -3,6 +3,7 @@ use crate::{
     app_info::AppInfo,
     auth::jwt::generate_token,
     boot::{read_config, BootConfig},
+    config::Config,
     database::models::user,
     environment::Environment,
     jobs::job_registry::JobRegistry,
@@ -10,9 +11,11 @@ use crate::{
     password::hash_password,
     rate_limiting::RateLimitState,
     router::router,
+    tests::test_database::test_database_url,
     websocket::connections::Connections,
 };
 use axum::Router;
+use chrono::Utc;
 use lettre::{transport::smtp::authentication::Credentials, AsyncSmtpTransport, Tokio1Executor};
 use sea_orm::{ActiveModelTrait, ConnectOptions, ConnectionTrait, Set, Statement};
 use sea_orm_migration::MigratorTrait;
@@ -21,6 +24,7 @@ use tokio::sync::OnceCell;
 use tracing::debug;
 
 static DB_SCHEMA_INITIALIZED: OnceCell<()> = OnceCell::const_new();
+static TEST_DATABASE_URL: OnceCell<String> = OnceCell::const_new();
 static TRACING_INITIALIZED: std::sync::Once = std::sync::Once::new();
 
 fn init_tracing() {
@@ -116,15 +120,35 @@ async fn drop_owned_public_objects(db: &sea_orm::DatabaseConnection) -> Result<(
     Ok(())
 }
 
+/// The database this test program runs on: its own fresh one when possible.
+///
+/// Decided once per process; every later call returns the same URL. See
+/// [`test_database`](super::test_database).
+pub async fn test_database_url_for_process(configured: &str) -> String {
+    TEST_DATABASE_URL
+        .get_or_init(|| test_database_url(configured))
+        .await
+        .clone()
+}
+
+/// Read the test config, pointed at this process's database.
+async fn read_test_config<ExtraConfig>() -> Config<ExtraConfig>
+where
+    ExtraConfig: Default + DeserializeOwned,
+{
+    let mut config = read_config::<ExtraConfig>(&Environment::Test);
+    config.database.url = test_database_url_for_process(&config.database.url).await;
+    config
+}
+
 async fn initialize_database_schema<AppMigrator: MigratorTrait>(fixture_loader: FixtureLoader) {
     use crate::database::setup_database_connection;
     use tracing::{debug, error, info, trace};
 
     info!("Initializing test database schema (one-time setup)");
 
-    let environment = Environment::Test;
     trace!("Reading test configuration");
-    let app_config = read_config::<()>(&environment);
+    let app_config = read_test_config::<()>().await;
 
     debug!("Connecting to test database for schema setup");
     let db = setup_database_connection(&app_config.database).await;
@@ -191,9 +215,9 @@ where
         .await;
 
     let environment = Environment::Test;
-    let app_config = read_config::<ExtraConfig>(&environment);
+    let app_config = read_test_config::<ExtraConfig>().await;
     // Token helpers only need the base config (`generate_token` reads `auth`).
-    let base_config = read_config::<()>(&environment);
+    let base_config = read_test_config::<()>().await;
 
     debug!("Creating single-connection pool for test isolation");
     let db = {
@@ -312,7 +336,7 @@ pub async fn verified_user(
     user::ActiveModel {
         email: Set(email.to_string()),
         password_hash: Set(Some(hash_password(password).expect("hash password"))),
-        email_verified_at: Set(Some(chrono::Utc::now().naive_utc())),
+        email_verified_at: Set(Some(Utc::now())),
         ..Default::default()
     }
     .insert(db)
