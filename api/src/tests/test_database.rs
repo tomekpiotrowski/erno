@@ -6,7 +6,7 @@
 //! ("migration file ... is missing"), and two APIs on one database took each
 //! other's jobs, so verification emails landed in the wrong mock inbox.
 //!
-//! The first [`setup_test`](super::setup_test) in a process creates
+//! The first [`setup_test`](super::setup_test()) in a process creates
 //! `<test database>_run_<process id>` with the admin role from
 //! `ERNO_ADMIN_DATABASE_URL` or `~/.erno/config.toml`, and labels it with a
 //! comment naming this machine and process. Rust tests have no hook that runs
