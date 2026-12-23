@@ -1,10 +1,12 @@
-import { Inject, Injectable, OnDestroy } from '@angular/core';
+import { Inject, Injectable, OnDestroy, Optional } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { BehaviorSubject, Subscription, firstValueFrom } from 'rxjs';
 import { filter } from 'rxjs/operators';
 import { ERNO_CONFIG, ErnoConfig } from '../erno.config';
 import { ErnoAuthService, jwtAccessTokenExpired } from '../auth/erno-auth.service';
 import { ErnoDatabaseService } from './erno-database.service';
+import { ErnoOutboxService } from './erno-outbox.service';
+import { ErnoRequestBudgetService } from './erno-request-budget.service';
 import { ErnoRealtimeService, SyncPushEvent } from '../realtime/erno-realtime.service';
 import { ErnoAppStateService } from '../app-state/erno-app-state.service';
 import { ErnoNetworkService } from '../network/erno-network.service';
@@ -89,6 +91,8 @@ export class ErnoSyncService implements OnDestroy {
     private appState: ErnoAppStateService,
     private network: ErnoNetworkService,
     private auth: ErnoAuthService,
+    @Optional() private outbox: ErnoOutboxService | null = null,
+    @Optional() private budget: ErnoRequestBudgetService | null = null,
   ) {
     // On foreground resume the realtime socket reconnects on its own; pull a
     // delta to catch up on anything missed while the app was backgrounded.
@@ -195,16 +199,26 @@ export class ErnoSyncService implements OnDestroy {
     }
     this._status.next('syncing');
     try {
+      if (this.outbox) {
+        await this.outbox.ready();
+      }
       for (const [entity, reg] of this.entityHandlers) {
         try {
           const since = await this.db.getLastSyncSeq(entity);
+          this.budget?.record();
           const response = await firstValueFrom(
             this.http.get<SyncDeltaResponse>(`${this.config.baseUrl}${reg.deltaPath}`, {
               params: { since },
             }),
           );
 
+          if (this.outbox) {
+            await this.outbox.ready();
+          }
           for (const row of response.items) {
+            if (this.outbox?.hasPending(entity, row.id)) {
+              continue;
+            }
             await reg.handler({
               entity,
               id: row.id,
@@ -240,6 +254,10 @@ export class ErnoSyncService implements OnDestroy {
     const reg = this.entityHandlers.get(event.entity);
     if (!reg) return;
     try {
+      if (this.outbox) {
+        await this.outbox.ready();
+        if (this.outbox.hasPending(event.entity, event.id)) return;
+      }
       await reg.handler({
         entity: event.entity,
         id: event.id,

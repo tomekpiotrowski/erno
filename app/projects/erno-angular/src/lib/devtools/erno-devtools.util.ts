@@ -2,7 +2,7 @@ import { DevJob, DevJobExecution, DevJobStatus } from './erno-dev-jobs.service';
 
 export type JobKindFilter = 'all' | 'attention' | 'failed';
 export type Tone = 'ok' | 'warn' | 'err' | 'muted';
-export type DevtoolsTab = 'status' | 'auth' | 'sync' | 'data' | 'emails' | 'jobs';
+export type DevtoolsTab = 'status' | 'auth' | 'sync' | 'outbox' | 'data' | 'emails' | 'jobs';
 
 export const DT_OK = 'oklch(0.755 0.085 168)';
 export const DT_WARN = 'oklch(0.80 0.095 82)';
@@ -212,6 +212,28 @@ export function syncLabel(status: string): string {
 export function syncTone(status: string): Tone {
   if (status === 'error' || status === 'offline') return 'err';
   if (status === 'syncing') return 'warn';
+  return 'ok';
+}
+
+export function outboxLabel(status: string): string {
+  switch (status) {
+    case 'sending':
+      return 'sending';
+    case 'waiting':
+      return 'waiting';
+    case 'offline':
+      return 'offline';
+    case 'paused':
+      return 'paused';
+    default:
+      return 'idle';
+  }
+}
+
+export function outboxTone(status: string, rejectedCount = 0): Tone {
+  if (rejectedCount > 0 || status === 'offline') return 'err';
+  if (status === 'sending' || status === 'waiting') return 'warn';
+  if (status === 'paused') return 'muted';
   return 'ok';
 }
 

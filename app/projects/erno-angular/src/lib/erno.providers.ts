@@ -12,6 +12,8 @@ import { ErnoAuthService } from './auth/erno-auth.service';
 import { ernoHttpInterceptor } from './http/erno-http.interceptor';
 import { ErnoRealtimeService } from './realtime/erno-realtime.service';
 import { ErnoDatabaseService } from './sync/erno-database.service';
+import { ErnoRequestBudgetService } from './sync/erno-request-budget.service';
+import { ErnoOutboxService } from './sync/erno-outbox.service';
 import { ErnoSyncService } from './sync/erno-sync.service';
 import { ErnoBillingService } from './billing/erno-billing.service';
 import { ErnoShareService } from './share/erno-share.service';
@@ -37,6 +39,8 @@ export function provideErno(config: ErnoConfig): EnvironmentProviders {
     ErnoNetworkService,
     ErnoRealtimeService,
     ErnoDatabaseService,
+    ErnoRequestBudgetService,
+    ErnoOutboxService,
     ErnoSyncService,
     ErnoBillingService,
     ErnoShareService,

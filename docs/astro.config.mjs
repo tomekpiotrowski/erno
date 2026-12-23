@@ -77,6 +77,7 @@ export default defineConfig({
             { label: 'Overview', link: '/app/' },
             { label: 'Authentication', link: '/app/authentication/' },
             { label: 'Sync', link: '/app/sync/' },
+            { label: 'Outbox', link: '/app/outbox/' },
             { label: 'Realtime', link: '/app/realtime/' },
             { label: 'Billing', link: '/app/billing/' },
             { label: 'Sharing', link: '/app/share/' },

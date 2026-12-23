@@ -12,6 +12,8 @@ export * from './lib/http/erno-http.interceptor';
 export * from './lib/http/erno-http.service';
 export * from './lib/realtime/erno-realtime.service';
 export * from './lib/sync/erno-database.service';
+export * from './lib/sync/erno-outbox.service';
+export * from './lib/sync/erno-request-budget.service';
 export * from './lib/sync/erno-sync.service';
 export * from './lib/billing/erno-billing.service';
 export * from './lib/share/erno-share.service';

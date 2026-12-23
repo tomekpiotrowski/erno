@@ -3,6 +3,7 @@ import {
   Component,
   DestroyRef,
   Inject,
+  Optional,
   isDevMode,
   OnInit,
   computed,
@@ -16,6 +17,8 @@ import { ERNO_CONFIG, ErnoConfig } from '../erno.config';
 import { ErnoAuthService } from '../auth/erno-auth.service';
 import { ErnoNetworkService } from '../network/erno-network.service';
 import { ErnoRealtimeService } from '../realtime/erno-realtime.service';
+import { OutboxEntry } from '../sync/erno-database.service';
+import { ErnoOutboxService, OutboxStatus } from '../sync/erno-outbox.service';
 import { ErnoSyncService, SyncStatus } from '../sync/erno-sync.service';
 import { ErnoDevMailService, MockEmail } from './erno-dev-mail.service';
 import { DevJob, ErnoDevJobsService } from './erno-dev-jobs.service';
@@ -24,6 +27,7 @@ import { ErnoDevtoolsAuthTab } from './tabs/auth-tab';
 import { ErnoDevtoolsDataTab } from './tabs/data-tab';
 import { ErnoDevtoolsEmailsTab } from './tabs/emails-tab';
 import { ErnoDevtoolsJobsTab } from './tabs/jobs-tab';
+import { ErnoDevtoolsOutboxTab } from './tabs/outbox-tab';
 import { ErnoDevtoolsStatusTab } from './tabs/status-tab';
 import { ErnoDevtoolsSyncTab } from './tabs/sync-tab';
 import {
@@ -38,6 +42,8 @@ import {
   formatClock,
   formatUptime,
   groupJobs,
+  outboxLabel,
+  outboxTone,
   prependPushEvent,
   syncLabel,
   syncTone,
@@ -53,6 +59,7 @@ const NOTE_MS = 3000;
     ErnoDevtoolsStatusTab,
     ErnoDevtoolsAuthTab,
     ErnoDevtoolsSyncTab,
+    ErnoDevtoolsOutboxTab,
     ErnoDevtoolsDataTab,
     ErnoDevtoolsEmailsTab,
     ErnoDevtoolsJobsTab,
@@ -126,6 +133,15 @@ const NOTE_MS = 3000;
                 (clearLog)="pushLog.set([])"
               />
             }
+            @if (tab() === 'outbox') {
+              <erno-devtools-outbox-tab
+                [status]="outboxStatus()"
+                [pending]="outboxPending()"
+                [rejected]="outboxRejected()"
+                (retryEntry)="retryOutbox($event)"
+                (discardEntry)="discardOutbox($event)"
+              />
+            }
             @if (tab() === 'data') {
               <erno-devtools-data-tab (note)="say($event)" />
             }
@@ -192,6 +208,9 @@ export class ErnoDevtoolsComponent implements OnInit {
   readonly syncStatus = signal<SyncStatus>('idle');
   readonly lastSyncError = signal<string | null>(null);
   readonly syncBusy = signal(false);
+  readonly outboxStatus = signal<OutboxStatus>('idle');
+  readonly outboxPending = signal<OutboxEntry[]>([]);
+  readonly outboxRejected = signal<OutboxEntry[]>([]);
   readonly apiReady = signal<boolean | null>(null);
   readonly online = signal(true);
   readonly simulatingOffline = signal(false);
@@ -216,19 +235,33 @@ export class ErnoDevtoolsComponent implements OnInit {
   readonly unreadCount = computed(() => this.unread().size);
 
   readonly healthColor = computed(() => {
-    if (this.syncStatus() === 'error' || this.failing() > 0) return DT_ERR;
-    if (this.running() > 0 || this.syncStatus() === 'syncing') return DT_WARN;
+    if (
+      this.syncStatus() === 'error' ||
+      this.failing() > 0 ||
+      this.outboxRejected().length > 0
+    ) {
+      return DT_ERR;
+    }
+    if (
+      this.running() > 0 ||
+      this.syncStatus() === 'syncing' ||
+      this.outboxStatus() === 'sending' ||
+      this.outboxStatus() === 'waiting'
+    ) {
+      return DT_WARN;
+    }
     return DT_OK;
   });
 
   readonly tabDefs = computed(() => {
     const emails = this.emails().length;
     const runs = this.jobs().length;
+    const outboxTotal = this.outboxPending().length + this.outboxRejected().length;
     return [
       {
         key: 'status' as const,
         label: 'Status',
-        count: this.syncStatus() === 'error' ? '!' : null,
+        count: this.syncStatus() === 'error' || this.outboxRejected().length > 0 ? '!' : null,
         tone: 'err' as const,
       },
       {
@@ -242,6 +275,12 @@ export class ErnoDevtoolsComponent implements OnInit {
         label: 'Sync',
         count: this.syncStatus() === 'error' ? '!' : null,
         tone: 'err' as const,
+      },
+      {
+        key: 'outbox' as const,
+        label: 'Outbox',
+        count: outboxTotal ? String(outboxTotal) : null,
+        tone: this.outboxRejected().length > 0 ? ('err' as const) : ('accent' as const),
       },
       {
         key: 'data' as const,
@@ -299,6 +338,16 @@ export class ErnoDevtoolsComponent implements OnInit {
               : '',
       },
       {
+        key: 'outbox',
+        val: outboxLabel(this.outboxStatus()),
+        tone: outboxTone(this.outboxStatus(), this.outboxRejected().length),
+        meta: `${this.outboxPending().length} pending · ${this.outboxRejected().length} refused`,
+        detail:
+          this.outboxRejected().length > 0
+            ? 'refused changes need retry or discard on the Outbox tab'
+            : '',
+      },
+      {
         key: 'api',
         val: api == null ? 'probing' : api ? 'ready' : 'unreachable',
         tone: api === false ? ('err' as const) : api ? ('ok' as const) : ('warn' as const),
@@ -326,6 +375,8 @@ export class ErnoDevtoolsComponent implements OnInit {
         return this.lastSyncError()
           ? this.lastSyncError()!
           : `${this.syncStatus()} · ${this.syncAt() ? formatClock(this.syncAt()!) : 'never pulled'}`;
+      case 'outbox':
+        return `${outboxLabel(this.outboxStatus())} · ${this.outboxPending().length} pending · ${this.outboxRejected().length} refused`;
       case 'data':
         return 'local IndexedDB · wipe is local only';
       case 'emails':
@@ -369,6 +420,7 @@ export class ErnoDevtoolsComponent implements OnInit {
     private network: ErnoNetworkService,
     private http: HttpClient,
     @Inject(ERNO_CONFIG) private config: ErnoConfig,
+    @Optional() private outbox: ErnoOutboxService | null = null,
   ) {}
 
   ngOnInit(): void {
@@ -391,6 +443,17 @@ export class ErnoDevtoolsComponent implements OnInit {
     this.sync.lastError$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(err => {
       this.lastSyncError.set(err);
     });
+    if (this.outbox) {
+      this.outbox.status$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(status => {
+        this.outboxStatus.set(status);
+      });
+      this.outbox.pending$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(entries => {
+        this.outboxPending.set(entries);
+      });
+      this.outbox.rejected$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(entries => {
+        this.outboxRejected.set(entries);
+      });
+    }
     this.refresh();
     this.pollTimer = setInterval(() => {
       if (this.open()) this.refresh();
@@ -477,6 +540,22 @@ export class ErnoDevtoolsComponent implements OnInit {
         this.loadJobs();
       },
     });
+  }
+
+  retryOutbox(id: number): void {
+    if (!this.outbox) return;
+    void this.outbox.retry(id).then(
+      () => this.say(`retrying #${id}`),
+      () => this.say(`retry #${id} failed`),
+    );
+  }
+
+  discardOutbox(id: number): void {
+    if (!this.outbox) return;
+    void this.outbox.discard(id).then(
+      () => this.say(`discarded #${id}`),
+      () => this.say(`discard #${id} failed`),
+    );
   }
 
   clearAll(): void {

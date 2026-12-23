@@ -9,6 +9,8 @@ import {
   formatUptime,
   groupJobs,
   groupRuns,
+  outboxLabel,
+  outboxTone,
   parseEmailAuthLink,
   prependPushEvent,
   statusLabel,
@@ -122,6 +124,13 @@ describe('erno-devtools formatting', () => {
     expect(statusLabel('pending_retry')).toBe('Retrying');
     expect(statusTone('failed')).toBe('err');
     expect(syncLabel('synced')).toBe('in step');
+    expect(outboxLabel('waiting')).toBe('waiting');
+    expect(outboxLabel('paused')).toBe('paused');
+    expect(outboxTone('idle', 0)).toBe('ok');
+    expect(outboxTone('sending', 0)).toBe('warn');
+    expect(outboxTone('idle', 2)).toBe('err');
+    expect(outboxTone('offline', 0)).toBe('err');
+    expect(outboxTone('paused', 0)).toBe('muted');
   });
 });
 

@@ -6,6 +6,8 @@ import { ERNO_CONFIG } from '../erno.config';
 import { AuthUser, ErnoAuthService } from '../auth/erno-auth.service';
 import { ErnoNetworkService } from '../network/erno-network.service';
 import { ErnoRealtimeService, SyncPushEvent } from '../realtime/erno-realtime.service';
+import { OutboxEntry } from '../sync/erno-database.service';
+import { ErnoOutboxService, OutboxStatus } from '../sync/erno-outbox.service';
 import { ErnoSyncService, SyncEntityInfo, SyncStatus } from '../sync/erno-sync.service';
 import { ErnoDevMailService, MockEmail } from './erno-dev-mail.service';
 import { DevJob, ErnoDevJobsService } from './erno-dev-jobs.service';
@@ -44,6 +46,11 @@ describe('ErnoDevtoolsComponent', () => {
   let connected$: BehaviorSubject<boolean>;
   let status$: BehaviorSubject<SyncStatus>;
   let lastError$: BehaviorSubject<string | null>;
+  let outboxStatus$: BehaviorSubject<OutboxStatus>;
+  let outboxPending$: BehaviorSubject<OutboxEntry[]>;
+  let outboxRejected$: BehaviorSubject<OutboxEntry[]>;
+  let outboxRetry: ReturnType<typeof vi.fn>;
+  let outboxDiscard: ReturnType<typeof vi.fn>;
   let pushEvents$: Subject<SyncPushEvent>;
   let mailList$: Subject<MockEmail[]>;
   let jobsList$: Subject<DevJob[]>;
@@ -80,6 +87,11 @@ describe('ErnoDevtoolsComponent', () => {
     });
     status$ = new BehaviorSubject<SyncStatus>('synced');
     lastError$ = new BehaviorSubject<string | null>(null);
+    outboxStatus$ = new BehaviorSubject<OutboxStatus>('idle');
+    outboxPending$ = new BehaviorSubject<OutboxEntry[]>([]);
+    outboxRejected$ = new BehaviorSubject<OutboxEntry[]>([]);
+    outboxRetry = vi.fn().mockName('outboxRetry').mockResolvedValue(undefined);
+    outboxDiscard = vi.fn().mockName('outboxDiscard').mockResolvedValue(undefined);
     pushEvents$ = new Subject<SyncPushEvent>();
     currentUser = signal<AuthUser | null>(null);
     mailList$ = new Subject();
@@ -163,6 +175,16 @@ describe('ErnoDevtoolsComponent', () => {
             pullDelta,
             entities,
             resetCursor,
+          },
+        },
+        {
+          provide: ErnoOutboxService,
+          useValue: {
+            status$: outboxStatus$.asObservable(),
+            pending$: outboxPending$.asObservable(),
+            rejected$: outboxRejected$.asObservable(),
+            retry: outboxRetry,
+            discard: outboxDiscard,
           },
         },
         {
@@ -479,5 +501,71 @@ describe('ErnoDevtoolsComponent', () => {
     await new Promise<void>(resolve => setTimeout(resolve, 0));
     fixture.detectChanges();
     expect(wipeSyncMeta).toHaveBeenCalled();
+  });
+
+  it('lists pending and refused outbox entries on the Outbox tab and retries/discards them', async () => {
+    outboxStatus$.next('waiting');
+    outboxRejected$.next([
+      {
+        id: 1,
+        userId: 'u1',
+        kind: 'solves.create',
+        method: 'POST',
+        path: '/api/solves',
+        entity: 'solves',
+        entityId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        status: 'rejected',
+        createdAt: Date.now(),
+        attempts: 1,
+        lastStatus: 422,
+        lastError: 'Invalid duration',
+        responseBody: { error: 'bad_duration' },
+      },
+    ]);
+    outboxPending$.next([
+      {
+        id: 2,
+        userId: 'u1',
+        kind: 'solves.delete',
+        method: 'DELETE',
+        path: '/api/solves/s2',
+        status: 'pending',
+        createdAt: Date.now(),
+        attempts: 2,
+        lastStatus: 503,
+        lastError: 'Service Unavailable',
+        responseBody: null,
+      },
+    ]);
+    flushLists();
+
+    // Status tab reflects outbox counts.
+    expect(fixture.nativeElement.textContent).toContain('outbox');
+    expect(fixture.nativeElement.textContent).toContain('1 pending · 1 refused');
+
+    clickTab('Outbox');
+    expect(fixture.nativeElement.textContent).toContain('solves.create');
+    expect(fixture.nativeElement.textContent).toContain('HTTP 422');
+    expect(fixture.nativeElement.textContent).toContain('solves.delete');
+
+    const refusedRow = [...fixture.nativeElement.querySelectorAll('.jrow')].find((el: HTMLElement) =>
+      el.textContent?.includes('solves.create'),
+    ) as HTMLElement;
+    refusedRow.click();
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('Invalid duration');
+    expect(fixture.nativeElement.textContent).toContain('bad_duration');
+
+    const retryBtn = [...fixture.nativeElement.querySelectorAll('button')].find(
+      (b: HTMLButtonElement) => b.textContent?.trim() === 'retry',
+    ) as HTMLButtonElement;
+    retryBtn.click();
+    expect(outboxRetry).toHaveBeenCalledWith(1);
+
+    const discardBtn = [...fixture.nativeElement.querySelectorAll('button')].find(
+      (b: HTMLButtonElement) => b.textContent?.trim() === 'discard',
+    ) as HTMLButtonElement;
+    discardBtn.click();
+    expect(outboxDiscard).toHaveBeenCalledWith(1);
   });
 });

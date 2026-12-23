@@ -10,7 +10,7 @@ import {
 } from '@angular/common/http';
 import { Observable, throwError } from 'rxjs';
 import { catchError, switchMap } from 'rxjs/operators';
-import { ErnoAuthService, ernoAccessToken, isFatalRefreshError } from '../auth/erno-auth.service';
+import { ErnoAuthService, ernoAccessToken } from '../auth/erno-auth.service';
 import { ERNO_CONFIG } from '../erno.config';
 
 /**
@@ -90,19 +90,12 @@ function handle401(
     return throwError(() => originalError);
   }
 
-  // `ErnoAuthService.refresh()` already coalesces concurrent callers onto one
-  // in-flight POST, so concurrent 401s share that request and then retry.
+  // `ErnoAuthService.refresh()` coalesces concurrent callers onto one in-flight
+  // POST and, on a fatal 401 from refresh, clears the session and awaits wiping
+  // Erno and registered app stores before re-throwing. Non-fatal refresh errors
+  // (0, 404, 429, 5xx) leave the stored session intact.
   return auth.refresh().pipe(
     switchMap(() => next(addToken(req))),
-    catchError(err => {
-      // Only a 401 from refresh means the token is dead. A restarting API
-      // answers 404 (liveness-only boot server), 0, 502, 503 — wiping the
-      // session on those is why a dev restart logged the user out.
-      if (isFatalRefreshError(err)) {
-        auth.logout().subscribe({ error: () => undefined });
-      }
-      return throwError(() => err);
-    }),
   );
 }
 

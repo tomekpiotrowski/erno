@@ -65,6 +65,7 @@ Either form registers all services and the HTTP interceptor that attaches JWT to
 | `ErnoAppStateService` | [Realtime](./realtime#app-state) | Tracks foreground/background state (Capacitor + web fallback) |
 | `ErnoDatabaseService` | [Sync](./sync) | Local IndexedDB via Dexie for offline storage |
 | `ErnoSyncService` | [Sync](./sync) | Delta sync between local Dexie store and backend |
+| `ErnoOutboxService` | [Outbox](./outbox) | Durable outgoing change queue with pacing, retry, and refused-change handling |
 | `ErnoStorageService` | [File storage](./storage) | File upload/download against backend S3/local storage |
 | `ErnoBillingService` | [Billing](./billing) | Stripe checkout and customer portal redirects |
 | `ErnoShareService` | [Sharing](./share) | Create/list/revoke shares and grants |
@@ -81,6 +82,7 @@ Either form registers all services and the HTTP interceptor that attaches JWT to
 |-----|-------------|
 | `baseUrl` | Base URL of the Erno API (e.g. `http://localhost:3000`) |
 | `wsUrl` | WebSocket URL of the Erno API (e.g. `ws://localhost:3000`) |
+| `outbox` | Optional `{ maxRequestsPerMinute }` pacing config for `ErnoOutboxService` (default `60`) |
 
 ## Architecture notes
 

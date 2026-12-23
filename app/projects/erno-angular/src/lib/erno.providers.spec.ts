@@ -5,6 +5,8 @@ import { firstValueFrom } from 'rxjs';
 import { provideErno } from './erno.providers';
 import { ErnoAuthService } from './auth/erno-auth.service';
 import { ErnoDatabaseService } from './sync/erno-database.service';
+import { ErnoOutboxService } from './sync/erno-outbox.service';
+import { ErnoRequestBudgetService } from './sync/erno-request-budget.service';
 import { ErrorHandler } from '@angular/core';
 import { ErnoErrorHandler } from './errors/erno-error-handler';
 import { ErnoErrorReporterService } from './errors/erno-error-reporter.service';
@@ -77,6 +79,11 @@ describe('provideErno', () => {
   it('registers the Erno database with the devtools registry', () => {
     const registry = TestBed.inject(ErnoDevtoolsRegistry);
     expect(registry.databases()).toHaveLength(1);
+  });
+
+  it('provides ErnoOutboxService and ErnoRequestBudgetService', () => {
+    expect(TestBed.inject(ErnoOutboxService)).toBeTruthy();
+    expect(TestBed.inject(ErnoRequestBudgetService).limit).toBe(60);
   });
 });
 

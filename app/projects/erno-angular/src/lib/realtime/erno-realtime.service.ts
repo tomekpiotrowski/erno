@@ -347,10 +347,10 @@ export class ErnoRealtimeService implements OnDestroy {
     try {
       await firstValueFrom(this.auth.refresh());
     } catch (err) {
-      // A 401 from refresh means the session is dead: clear local tokens so
-      // reconnects stop hammering /auth/refresh every few seconds and fall back
-      // to an anonymous socket instead.
-      if (isFatalRefreshError(err)) {
+      // `ErnoAuthService.refresh()` already clears tokens and wipes local data
+      // on a fatal 401. Fall back to `logout()` only if a test stub left the
+      // refresh token in place.
+      if (isFatalRefreshError(err) && this.auth.refreshToken) {
         this.auth.logout?.().subscribe({ error: () => undefined });
       }
     }

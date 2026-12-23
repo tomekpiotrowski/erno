@@ -44,11 +44,26 @@ export interface ErnoErrorReportingConfig {
   beforeSend?: (report: ErnoErrorReport) => ErnoErrorReport | null;
 }
 
+/**
+ * Configuration for the outgoing change queue (`ErnoOutboxService`).
+ *
+ * Docs: docs/src/content/docs/app/outbox.md
+ */
+export interface ErnoOutboxConfig {
+  /**
+   * Maximum requests per rolling 60-second window (shared with sync pulls).
+   * Defaults to 60, leaving headroom under Erno's default 100/minute server limit.
+   */
+  maxRequestsPerMinute?: number;
+}
+
 export interface ErnoConfig {
   baseUrl: string;
   wsUrl: string;
   /** Error reporting. Omit to leave it off. */
   errorReporting?: ErnoErrorReportingConfig;
+  /** Outgoing change queue. Omit to use defaults. */
+  outbox?: ErnoOutboxConfig;
 }
 
 export const ERNO_CONFIG = new InjectionToken<ErnoConfig>('ErnoConfig');

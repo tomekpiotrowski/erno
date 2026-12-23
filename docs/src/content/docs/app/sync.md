@@ -45,7 +45,14 @@ When the app returns to the foreground (see [`ErnoAppStateService`](/app/realtim
 
 `pullDelta()` is guarded against overlap, so a resume that lands during an in-flight pull reuses the existing request rather than issuing a second one.
 
+## Protecting unsent local changes
+
+When `ErnoOutboxService` holds a waiting or refused change for `(entity, id)`, `ErnoSyncService` skips incoming delta rows and realtime push events for that row so older server snapshots cannot overwrite local edits. The sync cursor still advances to `next_since`, and the outbox's `onSent` handler writes the server's final row once the change succeeds.
+
+Delta pulls also count toward the shared per-minute request budget configured on `ErnoConfig.outbox`. See [Outbox](/app/outbox/).
+
 ## See also
 
+- [Outbox](/app/outbox/) — durable queue of outgoing changes
 - [Sync (API)](/api/sync/) — migrations, `Syncable`, soft delete
 - [Sync an entity end-to-end](/guides/sync-an-entity/) — full walkthrough

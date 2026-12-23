@@ -7,6 +7,8 @@ import { of } from 'rxjs';
 import { ERNO_CONFIG } from '../erno.config';
 import { ErnoAuthService } from '../auth/erno-auth.service';
 import { ErnoDatabaseService } from './erno-database.service';
+import { ErnoOutboxService } from './erno-outbox.service';
+import { ErnoRequestBudgetService } from './erno-request-budget.service';
 import { ErnoRealtimeService, SyncPushEvent } from '../realtime/erno-realtime.service';
 import { ErnoAppStateService } from '../app-state/erno-app-state.service';
 import { ErnoNetworkService } from '../network/erno-network.service';
@@ -43,6 +45,13 @@ describe('ErnoSyncService', () => {
     refreshToken: string | null;
     refresh: Mock;
   };
+  let outboxStub: {
+    ready: Mock;
+    hasPending: Mock;
+  };
+  let budgetStub: {
+    record: Mock;
+  };
 
   beforeEach(() => {
     realtimeEvents = new Subject<SyncPushEvent>();
@@ -62,6 +71,13 @@ describe('ErnoSyncService', () => {
       refreshToken: 'refresh',
       refresh: vi.fn().mockName('refresh').mockReturnValue(of({ access_token: 'tok' })),
     };
+    outboxStub = {
+      ready: vi.fn().mockName('ready').mockResolvedValue(undefined),
+      hasPending: vi.fn().mockName('hasPending').mockReturnValue(false),
+    };
+    budgetStub = {
+      record: vi.fn().mockName('record'),
+    };
 
     TestBed.configureTestingModule({
       providers: [
@@ -71,6 +87,8 @@ describe('ErnoSyncService', () => {
         { provide: ErnoDatabaseService, useValue: dbStub },
         { provide: ErnoRealtimeService, useValue: realtimeStub },
         { provide: ErnoAuthService, useValue: authStub },
+        { provide: ErnoOutboxService, useValue: outboxStub },
+        { provide: ErnoRequestBudgetService, useValue: budgetStub },
         ErnoAppStateService,
         ErnoNetworkService,
         ErnoSyncService,
@@ -339,5 +357,64 @@ describe('ErnoSyncService', () => {
     expect(applied).toEqual(['owned-1']);
     expect(dbStub.setLastSyncSeq).not.toHaveBeenCalled();
     http.expectNone(DELTA_URL);
+  });
+
+  it('skips delta rows with pending or refused outbox entries while still advancing the cursor', async () => {
+    const applied: string[] = [];
+    outboxStub.hasPending.mockImplementation((entity: string, id: string) => entity === 'todos' && id === 'pending-1');
+    registerTodo(async item => {
+      applied.push(item.id);
+    });
+
+    const pull = service.pullDelta();
+    await flush();
+    http
+      .expectOne(r => r.url === DELTA_URL)
+      .flush({
+        items: [
+          { id: 'pending-1', sync_seq: 1, deleted_at: null, title: 'server version' },
+          { id: 'clean-2', sync_seq: 2, deleted_at: null, title: 'clean version' },
+        ],
+        next_since: 2,
+      });
+    await pull;
+
+    expect(outboxStub.ready).toHaveBeenCalled();
+    expect(applied).toEqual(['clean-2']);
+    expect(dbStub.setLastSyncSeq).toHaveBeenCalledWith('todos', 2);
+    expect(budgetStub.record).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips realtime push events for rows with pending or refused outbox entries', async () => {
+    const applied: string[] = [];
+    outboxStub.hasPending.mockImplementation((entity: string, id: string) => entity === 'todos' && id === 'pending-1');
+    registerTodo(async item => {
+      applied.push(item.id);
+    });
+
+    const started = service.start();
+    await flush();
+    http.expectOne(r => r.url === DELTA_URL).flush(emptyDelta());
+    await started;
+
+    realtimeEvents.next({
+      entity: 'todos',
+      id: 'pending-1',
+      sync_seq: 10,
+      deleted: false,
+      data: { id: 'pending-1' },
+      owned: true,
+    });
+    realtimeEvents.next({
+      entity: 'todos',
+      id: 'clean-2',
+      sync_seq: 11,
+      deleted: false,
+      data: { id: 'clean-2' },
+      owned: true,
+    });
+    await flush();
+
+    expect(applied).toEqual(['clean-2']);
   });
 });

@@ -67,7 +67,10 @@ describe('ErnoHttpInterceptor', () => {
     req.flush({});
   });
 
-  it('settles into signed-out instead of looping when the refresh token is dead', () => {
+  it('settles into signed-out and awaits wipe hooks without looping when the refresh token is dead', async () => {
+    const wipeHook = vi.fn().mockResolvedValue(undefined);
+    auth.registerLocalDataWipe(wipeHook);
+
     const failed = vi.fn().mockName('failed');
     client.get(PROJECTS_URL).subscribe({ next: () => undefined, error: failed });
 
@@ -82,10 +85,13 @@ describe('ErnoHttpInterceptor', () => {
       for (const r of pending) {
         r.flush('nope', { status: 401, statusText: 'Unauthorized' });
       }
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
     }
 
-    // The original call, then one refresh, then one logout — and quiet.
-    expect(rounds).toEqual([[PROJECTS_URL], [REFRESH_URL], [LOGOUT_URL]]);
+    // The original call, then one refresh — which clears the session and wipes
+    // local data directly without firing a redundant /logout with a dead token.
+    expect(rounds).toEqual([[PROJECTS_URL], [REFRESH_URL]]);
+    expect(wipeHook).toHaveBeenCalledTimes(1);
     expect(failed).toHaveBeenCalled();
     // The dead tokens are gone, so nothing reaches for a refresh again.
     expect(auth.refreshToken).toBeNull();

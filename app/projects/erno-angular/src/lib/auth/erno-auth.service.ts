@@ -1,8 +1,8 @@
 import { Inject, Injectable } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
-import { BehaviorSubject, Observable, from, throwError } from 'rxjs';
-import { catchError, finalize, shareReplay, switchMap, tap } from 'rxjs/operators';
+import { BehaviorSubject, Observable, from, of, throwError } from 'rxjs';
+import { catchError, finalize, map, shareReplay, switchMap } from 'rxjs/operators';
 import { ERNO_CONFIG, ErnoConfig } from '../erno.config';
 import { ErnoDatabaseService } from '../sync/erno-database.service';
 
@@ -79,6 +79,9 @@ export function isFatalRefreshError(err: unknown): boolean {
 
 @Injectable()
 export class ErnoAuthService {
+  private readonly localDataWipeHooks = new Set<() => Promise<void>>();
+  private inFlightWipe: Promise<void> | null = null;
+
   constructor(
     @Inject(ERNO_CONFIG) private config: ErnoConfig,
     private http: HttpClient,
@@ -108,9 +111,25 @@ export class ErnoAuthService {
   /** The refresh currently in flight, if any. See `refresh()`. */
   private inFlightRefresh: Observable<LoginResponse> | null = null;
 
+  /**
+   * Register a cleanup function that wipes the application's own local stores on sign-out.
+   *
+   * Every registered function is awaited alongside Erno's own database wipe on
+   * `logout()`, `deleteAccount()`, fatal token refresh errors, and before
+   * completing sign-in when leftover data belongs to another account.
+   *
+   * Returns a callback that unregisters the function.
+   */
+  registerLocalDataWipe(fn: () => Promise<void>): () => void {
+    this.localDataWipeHooks.add(fn);
+    return () => {
+      this.localDataWipeHooks.delete(fn);
+    };
+  }
+
   login(email: string, password: string): Observable<LoginResponse> {
     return this.http.post<LoginResponse>(`${this.config.baseUrl}/api/auth/login`, { email, password }).pipe(
-      tap(res => this.storeSession(res)),
+      switchMap(res => this.applySession$(res)),
     );
   }
 
@@ -121,8 +140,8 @@ export class ErnoAuthService {
   logout(): Observable<void> {
     return this.http.post<void>(`${this.config.baseUrl}/api/auth/logout`, { refresh_token: this.refreshToken }).pipe(
       // Clear tokens synchronously so nothing reaches for a refresh again, then
-      // await wiping IndexedDB before completing/erroring so a subsequent login
-      // on the same browser cannot race with an in-flight wipe.
+      // await wiping Erno and app stores before completing/erroring so a
+      // subsequent login on the same browser cannot race with an in-flight wipe.
       catchError(err => {
         this.clearSession();
         return from(this.wipeLocalData()).pipe(switchMap(() => throwError(() => err)));
@@ -143,17 +162,48 @@ export class ErnoAuthService {
       headers['X-Confirm-Password'] = password;
     }
     return this.http.delete<void>(`${this.config.baseUrl}/api/account`, { headers }).pipe(
-      tap(() => this.clearSession()),
-      switchMap(() => from(this.wipeLocalData())),
+      switchMap(() => {
+        this.clearSession();
+        return from(this.wipeLocalData());
+      }),
     );
   }
 
-  private async wipeLocalData(): Promise<void> {
-    try {
-      await this.db.clear();
-    } catch {
-      // ignore — server-side deletion already succeeded
-    }
+  /**
+   * Wipe Erno's local data and every registered application store.
+   *
+   * Runs all wipe tasks via `Promise.allSettled` so one failing hook never
+   * prevents other stores from clearing, and only clears `ownerUserId` once
+   * every wipe succeeds so an interrupted wipe is retried if another account
+   * signs in next.
+   */
+  private wipeLocalData(): Promise<void> {
+    const run = async (): Promise<void> => {
+      const hooks = [...this.localDataWipeHooks];
+      const clearErno = this.db.clearData ? () => this.db.clearData() : () => this.db.clear();
+      const tasks: Promise<unknown>[] = [
+        runSafely(clearErno),
+        ...hooks.map(fn => runSafely(fn)),
+      ];
+      const results = await Promise.allSettled(tasks);
+      const allSucceeded = results.every(result => result.status === 'fulfilled');
+      if (allSucceeded && this.db.clearOwnerUserId) {
+        try {
+          await this.db.clearOwnerUserId();
+        } catch {
+          // Leave owner intact so a subsequent different-account sign-in retries.
+        }
+      }
+    };
+
+    const prev = this.inFlightWipe;
+    const next = (prev ? prev.then(run, run) : run()).finally(() => {
+      if (this.inFlightWipe === next) {
+        this.inFlightWipe = null;
+      }
+    });
+    this.inFlightWipe = next;
+    return next;
   }
 
   /**
@@ -164,6 +214,10 @@ export class ErnoAuthService {
    * holding a 401. `restoreSession()`, a route guard and the HTTP interceptor
    * all reach for a refresh the moment an access token is missing, and on a cold
    * load they reach at once — so they share a single call rather than race.
+   *
+   * On a definitive rejection (`isFatalRefreshError`), clears the session and
+   * awaits wiping Erno and app stores before re-throwing so nothing leaks.
+   * Non-fatal errors (network failure, 404, 429, 5xx) leave session and data intact.
    */
   refresh(): Observable<LoginResponse> {
     this.inFlightRefresh ??= this.http
@@ -171,7 +225,14 @@ export class ErnoAuthService {
         refresh_token: this.refreshToken,
       })
       .pipe(
-        tap(res => this.storeSession(res)),
+        switchMap(res => this.applySession$(res)),
+        catchError(err => {
+          if (isFatalRefreshError(err)) {
+            this.clearSession();
+            return from(this.wipeLocalData()).pipe(switchMap(() => throwError(() => err)));
+          }
+          return throwError(() => err);
+        }),
         finalize(() => (this.inFlightRefresh = null)),
         shareReplay({ bufferSize: 1, refCount: false }),
       );
@@ -180,7 +241,7 @@ export class ErnoAuthService {
 
   verifyEmail(token: string): Observable<LoginResponse> {
     return this.http.post<LoginResponse>(`${this.config.baseUrl}/api/auth/email/verify`, { token }).pipe(
-      tap(res => this.storeSession(res)),
+      switchMap(res => this.applySession$(res)),
     );
   }
 
@@ -193,9 +254,12 @@ export class ErnoAuthService {
   }
 
   confirmPasswordReset(token: string, newPassword: string): Observable<LoginResponse> {
-    return this.http.post<LoginResponse>(`${this.config.baseUrl}/api/auth/password-reset/confirm`, { token, new_password: newPassword }).pipe(
-      tap(res => this.storeSession(res)),
-    );
+    return this.http
+      .post<LoginResponse>(`${this.config.baseUrl}/api/auth/password-reset/confirm`, {
+        token,
+        new_password: newPassword,
+      })
+      .pipe(switchMap(res => this.applySession$(res)));
   }
 
   /** Configured OAuth providers (for showing social buttons). */
@@ -216,8 +280,61 @@ export class ErnoAuthService {
   /** Exchange the one-time code from `/oauth/callback?code=` for a session. */
   exchangeOauthCode(code: string): Observable<LoginResponse> {
     return this.http.post<LoginResponse>(`${this.config.baseUrl}/api/auth/oauth/exchange`, { code }).pipe(
-      tap(res => this.storeSession(res)),
+      switchMap(res => this.applySession$(res)),
     );
+  }
+
+  private applySession$(res: LoginResponse): Observable<LoginResponse> {
+    if (!this.inFlightWipe && !this.db.getOwnerUserId) {
+      this.storeSession(res);
+      return of(res);
+    }
+    return from(this.applySession(res)).pipe(map(() => res));
+  }
+
+  private async applySession(res: LoginResponse): Promise<void> {
+    while (this.inFlightWipe) {
+      await this.inFlightWipe;
+    }
+
+    let previousOwner: string | null = null;
+    if (this.db.getOwnerUserId) {
+      try {
+        previousOwner = await this.db.getOwnerUserId();
+      } catch {
+        previousOwner = null;
+      }
+    }
+
+    // Only wipe when existing data belongs to a different account. Leaving
+    // `previousOwner === null` untouched preserves guest data on first sign-in.
+    if (previousOwner && previousOwner !== res.user.id) {
+      await this.wipeLocalData();
+    }
+
+    if (this.db.setOwnerUserId) {
+      try {
+        await this.db.setOwnerUserId(res.user.id);
+      } catch {
+        // Do not block sign-in if IndexedDB is unavailable.
+      }
+    }
+
+    this.storeSession(res);
+  }
+
+  private async ensureOwnerRecorded(userId: string): Promise<void> {
+    if (!this.db.getOwnerUserId || !this.db.setOwnerUserId) return;
+    if (this._currentUser.value?.id !== userId || this.inFlightWipe) return;
+    try {
+      const existing = await this.db.getOwnerUserId();
+      if (existing || this._currentUser.value?.id !== userId || this.inFlightWipe) {
+        return;
+      }
+      await this.db.setOwnerUserId(userId);
+    } catch {
+      // Ignore storage errors during passive session rehydration.
+    }
   }
 
   private storeSession(res: LoginResponse): void {
@@ -256,6 +373,7 @@ export class ErnoAuthService {
         if (user?.id && user?.email) {
           this._currentUser.next(user);
           this._authState.next('authenticated');
+          void this.ensureOwnerRecorded(user.id);
         }
       } catch {
         localStorage.removeItem(USER_KEY);
@@ -273,16 +391,22 @@ export class ErnoAuthService {
       }
       this.refresh().subscribe({
         error: err => {
-          if (isFatalRefreshError(err)) {
-            this.clearSession();
-          } else if (this._authState.value === 'restoring') {
-            // A network error, a 404 from the boot server, a 5xx: the API is
-            // down, not the session. Keep the stored refresh token intact, but
-            // only claim `authenticated` when we actually have a user profile.
+          // Fatal refresh errors already cleared the session and wiped local
+          // data inside `refresh()`. Non-fatal errors (network failure, 404
+          // from the boot server, 5xx) leave the stored refresh token intact.
+          if (!isFatalRefreshError(err) && this._authState.value === 'restoring') {
             this._authState.next(this._currentUser.value ? 'authenticated' : 'anonymous');
           }
         },
       });
     }
+  }
+}
+
+function runSafely(fn: () => Promise<void>): Promise<void> {
+  try {
+    return Promise.resolve(fn());
+  } catch (err) {
+    return Promise.reject(err);
   }
 }
