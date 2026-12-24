@@ -1,6 +1,13 @@
 import 'fake-indexeddb/auto';
+import { IDBKeyRange, indexedDB } from 'fake-indexeddb';
 import Dexie from 'dexie';
 import { ErnoDatabaseService } from './erno-database.service';
+
+// Dexie reads IndexedDB from the global scope when its module loads. The test
+// bundler can load Dexie from a shared chunk before 'fake-indexeddb/auto' has
+// set those globals, which left Dexie without IndexedDB in some runs.
+Dexie.dependencies.indexedDB = indexedDB;
+Dexie.dependencies.IDBKeyRange = IDBKeyRange;
 
 describe('ErnoDatabaseService', () => {
   let db: ErnoDatabaseService | null = null;

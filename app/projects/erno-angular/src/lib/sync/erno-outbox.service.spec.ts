@@ -1,4 +1,5 @@
 import 'fake-indexeddb/auto';
+import { IDBKeyRange, indexedDB } from 'fake-indexeddb';
 import Dexie from 'dexie';
 import { WritableSignal, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
@@ -13,6 +14,12 @@ import { ErnoNetworkService } from '../network/erno-network.service';
 import { ErnoDatabaseService, OutboxEntry } from './erno-database.service';
 import { ErnoRequestBudgetService } from './erno-request-budget.service';
 import { ErnoOutboxService, OutboxStatus, parseRetryAfterMs } from './erno-outbox.service';
+
+// Dexie reads IndexedDB from the global scope when its module loads. The test
+// bundler can load Dexie from a shared chunk before 'fake-indexeddb/auto' has
+// set those globals, which left Dexie without IndexedDB in some runs.
+Dexie.dependencies.indexedDB = indexedDB;
+Dexie.dependencies.IDBKeyRange = IDBKeyRange;
 
 function jwtWithExp(exp: number): string {
   const payload = btoa(JSON.stringify({ exp }))
