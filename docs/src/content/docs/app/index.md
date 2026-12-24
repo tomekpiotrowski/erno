@@ -82,7 +82,7 @@ Either form registers all services and the HTTP interceptor that attaches JWT to
 |-----|-------------|
 | `baseUrl` | Base URL of the Erno API (e.g. `http://localhost:3000`) |
 | `wsUrl` | WebSocket URL of the Erno API (e.g. `ws://localhost:3000`) |
-| `outbox` | Optional `{ maxRequestsPerMinute }` pacing config for `ErnoOutboxService` (default `60`) |
+| `outbox` | Optional `{ maxRequestsPerMinute, answerTimeoutMs, retryRefusedAtStart }` for `ErnoOutboxService` (defaults `60`, `60000`, `true`) |
 
 ## Architecture notes
 

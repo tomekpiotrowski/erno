@@ -25,9 +25,17 @@
           },
           "defaultConfiguration": "production"
         },
+        "test-build": {
+          "builder": "@angular/build:application",
+          "options": {
+            "tsConfig": "projects/erno-angular/tsconfig.spec.json",
+            "polyfills": []
+          }
+        },
         "test": {
           "builder": "@angular/build:unit-test",
           "options": {
+            "buildTarget": "erno-angular:test-build",
             "tsConfig": "projects/erno-angular/tsconfig.spec.json"
           }
         }

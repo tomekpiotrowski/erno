@@ -6,6 +6,7 @@ import { ERNO_CONFIG, ErnoConfig } from '../erno.config';
 import { ErnoAuthService, jwtAccessTokenExpired } from '../auth/erno-auth.service';
 import { ErnoDatabaseService } from './erno-database.service';
 import { ErnoOutboxService } from './erno-outbox.service';
+import type { OutboxHeldRow } from './erno-database.service';
 import { ErnoRequestBudgetService } from './erno-request-budget.service';
 import { ErnoRealtimeService, SyncPushEvent } from '../realtime/erno-realtime.service';
 import { ErnoAppStateService } from '../app-state/erno-app-state.service';
@@ -94,6 +95,9 @@ export class ErnoSyncService implements OnDestroy {
     @Optional() private outbox: ErnoOutboxService | null = null,
     @Optional() private budget: ErnoRequestBudgetService | null = null,
   ) {
+    // Rows held back while an outbox entry named them come back here once no
+    // entry names them any more.
+    this.outbox?.setRowApplier(row => this.applyHeld(row));
     // On foreground resume the realtime socket reconnects on its own; pull a
     // delta to catch up on anything missed while the app was backgrounded.
     this.subscriptions.add(
@@ -145,6 +149,11 @@ export class ErnoSyncService implements OnDestroy {
     this.started = true;
     this.subscriptions.add(this.realtime.events$.subscribe(event => void this.applyPush(event)));
     this.realtime.connect();
+    try {
+      await this.outbox?.releaseHeld();
+    } catch (err) {
+      this._lastError.next(pullErrorMessage(err));
+    }
     await this.pullDelta();
   }
 
@@ -199,9 +208,6 @@ export class ErnoSyncService implements OnDestroy {
     }
     this._status.next('syncing');
     try {
-      if (this.outbox) {
-        await this.outbox.ready();
-      }
       for (const [entity, reg] of this.entityHandlers) {
         try {
           const since = await this.db.getLastSyncSeq(entity);
@@ -212,18 +218,12 @@ export class ErnoSyncService implements OnDestroy {
             }),
           );
 
-          if (this.outbox) {
-            await this.outbox.ready();
-          }
           for (const row of response.items) {
-            if (this.outbox?.hasPending(entity, row.id)) {
-              continue;
-            }
-            await reg.handler({
+            await this.apply(reg, {
               entity,
               id: row.id,
               sync_seq: row.sync_seq,
-              deleted: row.deleted_at != null && row.deleted_at !== undefined,
+              deleted: row.deleted_at != null,
               data: row,
             });
           }
@@ -247,6 +247,32 @@ export class ErnoSyncService implements OnDestroy {
     }
   }
 
+  /**
+   * Hands one server row to its handler, through the outbox.
+   *
+   * While an outbox entry names the row, the outbox holds the version back
+   * instead, and hands it over once no entry names the row. The cursor still
+   * moves on, because the held version is stored.
+   */
+  private apply(reg: EntityRegistration, item: SyncDeltaItem): Promise<void> {
+    if (!this.outbox) return reg.handler(item);
+    return this.outbox.receive(item, () => reg.handler(item));
+  }
+
+  /** Applies a row the outbox held back. False when its entity has no handler. */
+  private async applyHeld(row: OutboxHeldRow): Promise<boolean> {
+    const reg = this.entityHandlers.get(row.entity);
+    if (!reg) return false;
+    await reg.handler({
+      entity: row.entity,
+      id: row.id,
+      sync_seq: row.sync_seq,
+      deleted: false,
+      data: row.data,
+    });
+    return true;
+  }
+
   private async applyPush(event: SyncPushEvent): Promise<void> {
     // Share-only pushes belong to ErnoSharedViewService, never the private
     // per-user IndexedDB store.
@@ -254,11 +280,7 @@ export class ErnoSyncService implements OnDestroy {
     const reg = this.entityHandlers.get(event.entity);
     if (!reg) return;
     try {
-      if (this.outbox) {
-        await this.outbox.ready();
-        if (this.outbox.hasPending(event.entity, event.id)) return;
-      }
-      await reg.handler({
+      await this.apply(reg, {
         entity: event.entity,
         id: event.id,
         sync_seq: event.sync_seq,

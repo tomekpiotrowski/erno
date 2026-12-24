@@ -512,9 +512,9 @@ describe('ErnoDevtoolsComponent', () => {
         kind: 'solves.create',
         method: 'POST',
         path: '/api/solves',
-        entity: 'solves',
-        entityId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        rowIds: ['aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'],
         status: 'rejected',
+        reported: true,
         createdAt: Date.now(),
         attempts: 1,
         lastStatus: 422,
@@ -529,7 +529,9 @@ describe('ErnoDevtoolsComponent', () => {
         kind: 'solves.delete',
         method: 'DELETE',
         path: '/api/solves/s2',
+        rowIds: ['s2'],
         status: 'pending',
+        reported: false,
         createdAt: Date.now(),
         attempts: 2,
         lastStatus: 503,
@@ -555,6 +557,7 @@ describe('ErnoDevtoolsComponent', () => {
     fixture.detectChanges();
     expect(fixture.nativeElement.textContent).toContain('Invalid duration');
     expect(fixture.nativeElement.textContent).toContain('bad_duration');
+    expect(fixture.nativeElement.textContent).toContain('aaaaaaaa');
 
     const retryBtn = [...fixture.nativeElement.querySelectorAll('button')].find(
       (b: HTMLButtonElement) => b.textContent?.trim() === 'retry',

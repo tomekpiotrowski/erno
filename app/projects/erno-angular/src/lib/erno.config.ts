@@ -55,6 +55,18 @@ export interface ErnoOutboxConfig {
    * Defaults to 60, leaving headroom under Erno's default 100/minute server limit.
    */
   maxRequestsPerMinute?: number;
+  /**
+   * How long to wait for the answer to one entry, in milliseconds, including
+   * every request of a custom `send`. A request without an answer would hold up
+   * every change after it, so it is given up and tried again later.
+   * Defaults to 60 000.
+   */
+  answerTimeoutMs?: number;
+  /**
+   * Whether `start()` moves refused entries back to waiting, to try each once
+   * more (a fix on the server may have shipped meanwhile). Defaults to true.
+   */
+  retryRefusedAtStart?: boolean;
 }
 
 export interface ErnoConfig {

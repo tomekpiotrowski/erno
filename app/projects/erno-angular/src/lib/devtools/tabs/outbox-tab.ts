@@ -53,9 +53,13 @@ import { formatClock, outboxLabel, outboxTone, shortId, toneColor } from '../ern
         @if (expandedId() === entry.id) {
           <div class="jexp">
             <span class="sdetail" style="font-family: var(--dt-mono);">
-              {{ entry.method }} {{ entry.path }}
-              @if (entry.entity && entry.entityId) {
-                · {{ entry.entity }} {{ shortId(entry.entityId) }}
+              @if (entry.method && entry.path) {
+                {{ entry.method }} {{ entry.path }}
+              } @else {
+                custom send
+              }
+              @for (rowId of entry.rowIds ?? []; track rowId) {
+                · {{ shortId(rowId) }}
               }
             </span>
             <div class="errbox">
@@ -109,9 +113,13 @@ import { formatClock, outboxLabel, outboxTone, shortId, toneColor } from '../ern
         @if (expandedId() === entry.id) {
           <div class="jexp">
             <span class="sdetail" style="font-family: var(--dt-mono);">
-              {{ entry.method }} {{ entry.path }}
-              @if (entry.entity && entry.entityId) {
-                · {{ entry.entity }} {{ shortId(entry.entityId) }}
+              @if (entry.method && entry.path) {
+                {{ entry.method }} {{ entry.path }}
+              } @else {
+                custom send
+              }
+              @for (rowId of entry.rowIds ?? []; track rowId) {
+                · {{ shortId(rowId) }}
               }
             </span>
             @if (entry.lastError) {

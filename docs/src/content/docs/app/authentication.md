@@ -130,7 +130,7 @@ const unregister = this.auth.registerLocalDataWipe(async () => {
 });
 ```
 
-Every registered function is awaited alongside wiping Erno's own database (`syncMeta` and `outbox`) before the sign-out observable finishes on all three sign-out paths:
+Every registered function is awaited alongside wiping Erno's own database (`syncMeta`, `outbox` and `outboxHeld`) and the outbox tables in the app's database when it keeps them there, before the sign-out observable finishes on all three sign-out paths:
 
 - Explicit `logout()` (even if the logout HTTP call fails)
 - `deleteAccount()`

@@ -1,7 +1,25 @@
-import { Inject, Injectable, OnDestroy, Optional } from '@angular/core';
+import {
+  Inject,
+  Injectable,
+  InjectionToken,
+  OnDestroy,
+  Optional,
+  Provider,
+} from '@angular/core';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
-import { BehaviorSubject, Subscription, firstValueFrom } from 'rxjs';
-import { skip } from 'rxjs/operators';
+import Dexie, { Table, liveQuery } from 'dexie';
+import {
+  BehaviorSubject,
+  Observable,
+  Subject,
+  Subscription,
+  defer,
+  firstValueFrom,
+  from,
+  isObservable,
+  of,
+} from 'rxjs';
+import { map, shareReplay, skip, switchMap, timeout } from 'rxjs/operators';
 import { ERNO_CONFIG, ErnoConfig } from '../erno.config';
 import {
   ErnoAuthService,
@@ -15,6 +33,7 @@ import {
   ErnoDatabaseService,
   NewOutboxEntry,
   OutboxEntry,
+  OutboxHeldRow,
   OutboxHttpMethod,
 } from './erno-database.service';
 import { ErnoRequestBudgetService } from './erno-request-budget.service';
@@ -23,21 +42,81 @@ export type OutboxStatus = 'idle' | 'sending' | 'waiting' | 'offline' | 'paused'
 
 export interface OutboxEnqueueInput {
   kind: string;
-  method: OutboxHttpMethod;
-  path: string;
+  /** Needed unless the kind registers its own `send`. */
+  method?: OutboxHttpMethod;
+  /** Needed unless the kind registers its own `send`. */
+  path?: string;
   body?: unknown;
-  entity?: string;
-  entityId?: string;
+  /** Every row the server changes because of this entry. */
+  rowIds?: string[];
+  /**
+   * The rows whose earlier refused or waiting entries this one must wait for,
+   * and that it holds up in turn. Defaults to all of `rowIds`.
+   *
+   * An entry that names extra rows only so their server versions are held back
+   * (for example the items a split moves) leaves them out here, so a refusal of
+   * one of them does not keep it waiting.
+   */
+  waitsOn?: string[];
   meta?: unknown;
 }
 
 export interface OutboxKindHandlers {
-  /** Called with the server's response body after a 2xx or accepted status, before the entry is removed. */
-  onSent?: (entry: OutboxEntry, responseBody: unknown) => Promise<void> | void;
+  /**
+   * Sends the entry and returns the server's answer, replacing the built-in
+   * `method`/`path`/`body` request.
+   *
+   * May make several requests. A returned value counts as a 2xx answer; a thrown
+   * `HttpErrorResponse` is handled like the built-in request's errors, and any
+   * other error means "try again later".
+   */
+  send?: (entry: OutboxEntry) => Promise<unknown> | Observable<unknown>;
+  /** Called with the server's answer after a 2xx or accepted status, before the entry is removed. */
+  onSent?: (entry: OutboxEntry, answer: unknown) => Promise<void> | void;
   /** Called before removing an entry when the user or app discards it. */
   onDiscarded?: (entry: OutboxEntry) => Promise<void> | void;
   /** Extra HTTP status codes outside 2xx counted as sent (for example `[404]` on a delete). */
   acceptStatuses?: number[];
+}
+
+/**
+ * Where the outbox keeps its entries and held rows: two tables of one Dexie database.
+ *
+ * Handing in tables of the app's own database lets the app save its rows and
+ * their outbox entries in one transaction, so a crash leaves both or neither.
+ */
+export interface ErnoOutboxStorage {
+  entries: Table<OutboxEntry, number, NewOutboxEntry>;
+  held: Table<OutboxHeldRow, string>;
+}
+
+export const ERNO_OUTBOX_STORAGE = new InjectionToken<ErnoOutboxStorage>('ERNO_OUTBOX_STORAGE');
+
+/**
+ * Keeps the outbox in the app's own Dexie database.
+ *
+ * IndexedDB cannot run one transaction across two databases, so an app that
+ * needs its rows and their outbox entries saved together hands in two tables
+ * of its database (declared with `ERNO_OUTBOX_TABLES`).
+ *
+ * The factory runs in an injection context. In this mode `onSent`, `onDiscarded`
+ * and sync handlers run inside a transaction over every table of that database,
+ * so they may only use that database.
+ */
+export function provideErnoOutboxStorage(factory: () => ErnoOutboxStorage): Provider {
+  return { provide: ERNO_OUTBOX_STORAGE, useFactory: factory };
+}
+
+/** Applies a released held row through the sync handler. Returns false when no handler took it. */
+export type OutboxRowApplier = (row: OutboxHeldRow) => Promise<boolean>;
+
+/** One pulled or pushed server row, as `ErnoSyncService` hands it to the outbox. */
+export interface OutboxIncomingRow {
+  entity: string;
+  id: string;
+  sync_seq: number;
+  deleted: boolean;
+  data: unknown;
 }
 
 /**
@@ -66,48 +145,77 @@ export function parseRetryAfterMs(
   return null;
 }
 
+const DEFAULT_ANSWER_TIMEOUT_MS = 60_000;
+
+type SendOutcome = 'sent' | 'continue' | 'stop';
+
 /**
  * Durable outgoing change queue for offline-capable Erno applications.
  *
- * Stores unsent HTTP writes in IndexedDB (`ErnoDatabaseService.outbox`), sends
- * them strictly one at a time in insertion order for the signed-in user, paces
- * requests under the configured per-minute budget, retries transient failures
- * with jittered backoff, and keeps permanently refused writes so the app can
- * inspect, retry, or discard them.
+ * Changes made offline, or just before the app closes, are lost when a request
+ * is sent once and forgotten. The outbox keeps each one in IndexedDB until the
+ * server has answered it, and never silently drops one the server refused.
+ *
+ * The database is the source of truth: every step reads the next entry from
+ * it, so several tabs (one sending at a time, through `navigator.locks`) and
+ * entries saved in the app's own transactions are both safe. Entries go one at
+ * a time, oldest first. A refused entry keeps later entries naming one of its
+ * rows waiting, and lets the others go on. While an entry names a row,
+ * `ErnoSyncService` holds pulled and pushed versions of it back here, and
+ * applies the newest once no entry names the row.
  *
  * Register handlers per change kind via `register()`, then call `start()` once
  * (matching `ErnoSyncService`) so a page reload never sends an entry before its
- * `onSent` handler is attached.
+ * handlers are attached.
  */
 @Injectable()
 export class ErnoOutboxService implements OnDestroy {
-  private readonly _pending = new BehaviorSubject<OutboxEntry[]>([]);
-  readonly pending$ = this._pending.asObservable();
-
-  private readonly _rejected = new BehaviorSubject<OutboxEntry[]>([]);
-  readonly rejected$ = this._rejected.asObservable();
-
   private readonly _status = new BehaviorSubject<OutboxStatus>('idle');
   readonly status$ = this._status.asObservable();
 
+  private readonly _saved = new Subject<void>();
+  /** Emits once after a run of entries has reached the server. */
+  readonly saved$ = this._saved.asObservable();
+
+  private readonly _refused = new Subject<OutboxEntry>();
+  /** Emits each entry the first time the server refuses it. */
+  readonly refused$ = this._refused.asObservable();
+
+  /** Waiting entries of the signed-in user, oldest first. Updates across tabs. */
+  readonly pending$: Observable<OutboxEntry[]>;
+  /** Refused entries of the signed-in user, oldest first. Updates across tabs. */
+  readonly rejected$: Observable<OutboxEntry[]>;
+
+  private readonly baseUrl: string;
+  private readonly entries: Table<OutboxEntry, number, NewOutboxEntry>;
+  private readonly held: Table<OutboxHeldRow, string>;
+  /** The tables live in the app's database, so row changes share one transaction with them. */
+  private readonly shared: boolean;
+  private readonly answerTimeoutMs: number;
+  private readonly retryRefusedAtStart: boolean;
+
   private readonly handlers = new Map<string, OutboxKindHandlers>();
-  private readonly protectedEntities = new Set<string>();
-  private readonly discardingIds = new Set<number>();
+  /**
+   * Entries this tab is discarding. With the outbox in Erno's own database no
+   * transaction keeps a send and a discard apart, so these are neither sent
+   * nor completed meanwhile.
+   */
+  private readonly discarding = new Set<number>();
+  /** The entry this tab is sending, until its answer has been handled. */
+  private sending: { id: number; done: Promise<void> } | null = null;
   private readonly subscriptions = new Subscription();
   private readonly unregisterWipe: (() => void) | null;
+  private applyRow: OutboxRowApplier | null = null;
 
   private started = false;
   private draining = false;
   private drainRequested = false;
-  private completingEntryId: number | null = null;
   private pausedForAuth = false;
   private backoffAttempt = 0;
   private backoffUntil = 0;
   private rateLimitUntil = 0;
   private waitTimer: ReturnType<typeof setTimeout> | null = null;
-  private loadedUserId: string | null = null;
-  private loadGeneration = 0;
-  private loadPromise: Promise<void> = Promise.resolve();
+  private signedInUserId: string | null;
   private destroyed = false;
 
   get isStarted(): boolean {
@@ -115,24 +223,52 @@ export class ErnoOutboxService implements OnDestroy {
   }
 
   constructor(
-    @Inject(ERNO_CONFIG) private readonly config: ErnoConfig,
+    @Inject(ERNO_CONFIG) config: ErnoConfig,
     private readonly http: HttpClient,
-    private readonly db: ErnoDatabaseService,
+    db: ErnoDatabaseService,
     private readonly auth: ErnoAuthService,
     private readonly network: ErnoNetworkService,
     private readonly appState: ErnoAppStateService,
     @Optional() private readonly budget: ErnoRequestBudgetService | null = null,
+    @Optional() @Inject(ERNO_OUTBOX_STORAGE) storage: ErnoOutboxStorage | null = null,
   ) {
-    const initialUser = this.auth.currentUser();
-    this.loadedUserId = initialUser?.id ?? null;
-    if (!initialUser) {
+    this.baseUrl = config.baseUrl;
+    this.answerTimeoutMs = config.outbox?.answerTimeoutMs ?? DEFAULT_ANSWER_TIMEOUT_MS;
+    this.retryRefusedAtStart = config.outbox?.retryRefusedAtStart ?? true;
+
+    if (storage) {
+      if (storage.entries.db !== storage.held.db) {
+        throw new Error('ErnoOutboxStorage: entries and held must be tables of one database');
+      }
+      this.entries = storage.entries;
+      this.held = storage.held;
+      this.shared = true;
+    } else {
+      this.entries = db.outbox;
+      this.held = db.outboxHeld;
+      this.shared = false;
+    }
+
+    const user$ = this.auth.currentUser$ ?? of(this.auth.currentUser());
+    const entries$ = user$.pipe(
+      map(user => user?.id ?? null),
+      switchMap(userId =>
+        userId
+          ? from(liveQuery(() => this.entries.where('userId').equals(userId).sortBy('id')))
+          : of([] as OutboxEntry[]),
+      ),
+      shareReplay({ bufferSize: 1, refCount: true }),
+    );
+    this.pending$ = entries$.pipe(map(rows => rows.filter(row => row.status === 'pending')));
+    this.rejected$ = entries$.pipe(map(rows => rows.filter(row => row.status === 'rejected')));
+
+    this.signedInUserId = this.auth.currentUser()?.id ?? null;
+    if (!this.signedInUserId) {
       this._status.next('paused');
     }
 
-    this.loadPromise = this.reloadForUser(this.loadedUserId);
-
     this.unregisterWipe = this.auth.registerLocalDataWipe
-      ? this.auth.registerLocalDataWipe(() => this.handleLocalDataWiped())
+      ? this.auth.registerLocalDataWipe(() => this.wipe())
       : null;
 
     if (this.auth.currentUser$) {
@@ -145,89 +281,83 @@ export class ErnoOutboxService implements OnDestroy {
 
     this.subscriptions.add(
       this.network.online$.subscribe(() => {
-        this.backoffAttempt = 0;
-        this.backoffUntil = 0;
-        if (this.started) {
-          this.clearWaitTimer();
-          void this.drain();
-        }
+        this.resetBackoff();
+        this.clearWaitTimer();
+        void this.drain();
       }),
     );
 
     this.subscriptions.add(
       this.network.offline$.subscribe(() => {
         this.clearWaitTimer();
-        if (
-          this.started &&
-          this.auth.currentUser() &&
-          !this.pausedForAuth &&
-          this._pending.value.length > 0
-        ) {
-          this._status.next('offline');
-        }
+        void this.drain();
       }),
     );
 
-    this.subscriptions.add(
-      this.appState.resumed$.subscribe(() => {
-        if (this.started) {
-          void this.drain();
-        }
-      }),
-    );
+    this.subscriptions.add(this.appState.resumed$.subscribe(() => void this.drain()));
   }
 
-  /** Register `onSent`, `onDiscarded`, and accepted status codes for one change kind. */
+  /** Register `send`, `onSent`, `onDiscarded`, and accepted status codes for one change kind. */
   register(kind: string, handlers: OutboxKindHandlers): void {
     this.handlers.set(kind, handlers);
-  }
-
-  /** Wait until the current user's persisted outbox entries have been loaded from IndexedDB. */
-  ready(): Promise<void> {
-    return this.loadPromise;
   }
 
   /**
    * Begin sending queued changes. Idempotent.
    *
    * Call after registering all change kinds so reload recovery never sends an
-   * entry before its `onSent` callback is registered.
+   * entry before its handlers are registered. Unless `retryRefusedAtStart` is
+   * off, refused entries are tried once more.
    */
   async start(): Promise<void> {
-    await this.ready();
     if (this.started) return;
     this.started = true;
-    this.updateRestingStatus();
+    if (this.retryRefusedAtStart) {
+      await this.entries
+        .filter(entry => entry.status === 'rejected')
+        .modify({
+          status: 'pending',
+          attempts: 0,
+          lastStatus: null,
+          lastError: null,
+          responseBody: null,
+        });
+    }
     void this.drain();
   }
 
   /**
-   * Persist an outgoing change for the signed-in user before returning.
+   * Persist an outgoing change for the signed-in user.
    *
-   * Throws if no user is signed in. Triggers sending immediately once `start()`
-   * has been called.
+   * Called inside a Dexie transaction of the database holding the outbox, the
+   * entry is saved with that transaction, and sending starts only after it
+   * commits. Throws if no user is signed in, or if the entry has neither
+   * `method` and `path` nor a registered `send` for its kind.
    */
   async enqueue(input: OutboxEnqueueInput): Promise<OutboxEntry> {
+    // Nothing asynchronous may run before `add()`: awaiting anything else
+    // would let the caller's transaction commit without the entry.
     const user = this.auth.currentUser();
     if (!user) {
       throw new Error('Cannot enqueue outbox entry while signed out');
     }
-
-    await this.ready();
-    if (this.auth.currentUser()?.id !== user.id) {
-      throw new Error('Cannot enqueue outbox entry while signed out');
+    if (!(input.method && input.path) && !this.handlers.get(input.kind)?.send) {
+      throw new Error(
+        `Outbox entry of kind "${input.kind}" needs method and path, or a registered send`,
+      );
     }
 
     const record: NewOutboxEntry = {
       userId: user.id,
       kind: input.kind,
-      method: input.method,
-      path: input.path,
+      ...(input.method !== undefined ? { method: input.method } : {}),
+      ...(input.path !== undefined ? { path: input.path } : {}),
       ...(input.body !== undefined ? { body: input.body } : {}),
-      ...(input.entity !== undefined ? { entity: input.entity } : {}),
-      ...(input.entityId !== undefined ? { entityId: input.entityId } : {}),
+      rowIds: [...new Set(input.rowIds ?? [])],
+      ...(input.waitsOn !== undefined ? { waitsOn: [...new Set(input.waitsOn)] } : {}),
       ...(input.meta !== undefined ? { meta: input.meta } : {}),
       status: 'pending',
+      reported: false,
       createdAt: Date.now(),
       attempts: 0,
       lastStatus: null,
@@ -235,128 +365,138 @@ export class ErnoOutboxService implements OnDestroy {
       responseBody: null,
     };
 
-    const id = await this.db.outbox.add(record);
-    const entry: OutboxEntry = { ...record, id };
-
-    // If the user signed out or switched accounts while the write was in flight,
-    // remove the orphaned record so it cannot linger in IndexedDB.
-    if (this.destroyed || this.auth.currentUser()?.id !== user.id || this.loadedUserId !== user.id) {
-      await this.db.outbox.delete(id).catch(() => undefined);
-      throw new Error('Cannot enqueue outbox entry while signed out');
-    }
-
-    // Reload from Dexie (bumping loadGeneration) so concurrent reload/complete
-    // operations can neither duplicate nor overwrite the newly persisted entry.
-    await this.reloadForUser(user.id);
-    if (this.started) {
-      void this.drain();
-    }
-
-    return entry;
+    const id = await this.entries.add(record);
+    // A new change is worth trying at once, even after a failure; a rate limit
+    // still holds (`rateLimitUntil`).
+    this.backoffUntil = 0;
+    this.kick();
+    return { ...record, id };
   }
 
   /**
-   * True when `(entity, entityId)` has a waiting or refused change for the signed-in user.
+   * Entries naming any of `rowIds`, oldest first.
    *
-   * `ErnoSyncService` uses this to avoid overwriting local state with older
-   * server rows until the queued change finishes or is discarded.
+   * Lets a kind's `send` look at other entries, for example to leave out rows
+   * whose create was refused. Joins the current transaction.
    */
-  hasPending(entity: string, entityId: string): boolean {
-    return this.protectedEntities.has(entityKey(entity, entityId));
+  async entriesNaming(rowIds: string[]): Promise<OutboxEntry[]> {
+    const userId = this.auth.currentUser()?.id;
+    if (!userId || rowIds.length === 0) return [];
+    return this.entries
+      .where('rowIds')
+      .anyOf(rowIds)
+      .distinct()
+      .filter(entry => entry.userId === userId)
+      .sortBy('id');
   }
 
   /** Move a permanently refused entry back to pending and trigger sending. */
   async retry(id: number): Promise<void> {
-    await this.ready();
     const userId = this.auth.currentUser()?.id;
-    if (!userId || !this.db.outbox) return;
-
-    const entry = await this.db.outbox.get(id);
-    if (
-      !entry ||
-      entry.userId !== userId ||
-      entry.status !== 'rejected' ||
-      this.auth.currentUser()?.id !== userId ||
-      this.loadedUserId !== userId
-    ) {
-      return;
-    }
-
-    await this.db.outbox.update(id, {
-      status: 'pending',
-      attempts: 0,
-      lastStatus: null,
-      lastError: null,
-      responseBody: null,
-    });
-
-    await this.reloadForUser(userId);
-    this.backoffAttempt = 0;
-    this.backoffUntil = 0;
+    if (!userId) return;
+    const changed = await this.entries
+      .where('id')
+      .equals(id)
+      .filter(entry => entry.userId === userId && entry.status === 'rejected')
+      .modify({
+        status: 'pending',
+        attempts: 0,
+        lastStatus: null,
+        lastError: null,
+        responseBody: null,
+      });
+    if (changed === 0) return;
+    this.resetBackoff();
     this.clearWaitTimer();
-    if (this.started) {
-      void this.drain();
-    }
+    this.kick();
   }
 
   /**
    * Discard a waiting or refused entry after awaiting its `onDiscarded` handler.
    *
-   * If `onDiscarded` throws, the entry stays in IndexedDB so nothing is lost.
+   * Rows no other entry names get their held server version applied. If
+   * `onDiscarded` throws, the entry stays, so nothing is lost.
    */
   async discard(id: number): Promise<void> {
-    if (this.discardingIds.has(id) || this.completingEntryId === id) {
-      return;
+    const userId = this.auth.currentUser()?.id;
+    if (!userId) return;
+    // An entry on its way is discarded only once its answer is in: undoing a
+    // change locally while the server takes it would make the two disagree.
+    while (this.sending?.id === id) {
+      await this.sending.done;
     }
-    this.discardingIds.add(id);
+    if (this.discarding.has(id)) return;
+    this.discarding.add(id);
+    let discarded: boolean;
     try {
-      await this.ready();
-      const userId = this.auth.currentUser()?.id;
-      if (!userId || !this.db.outbox) return;
-
-      const entry = await this.db.outbox.get(id);
-      if (
-        !entry ||
-        entry.userId !== userId ||
-        this.auth.currentUser()?.id !== userId ||
-        this.loadedUserId !== userId
-      ) {
-        return;
-      }
-
-      const wasHeadPending = this._pending.value[0]?.id === id;
-      const handler = this.handlers.get(entry.kind);
-      if (handler?.onDiscarded) {
-        await handler.onDiscarded(entry);
-      }
-
-      if (this.destroyed || this.auth.currentUser()?.id !== userId || this.loadedUserId !== userId) {
-        return;
-      }
-
-      await this.db.outbox.delete(id);
-      this.discardingIds.delete(id);
-      await this.reloadForUser(userId);
-
-      if (wasHeadPending) {
-        this.backoffAttempt = 0;
-        this.backoffUntil = 0;
-        this.clearWaitTimer();
-      }
-      this.updateRestingStatus();
+      discarded = await this.withRows(async () => {
+        if (this.auth.currentUser()?.id !== userId) return false;
+        const entry = await this.entries.get(id);
+        if (!entry || entry.userId !== userId) return false;
+        await this.handlers.get(entry.kind)?.onDiscarded?.(entry);
+        await this.entries.delete(id);
+        await this.releaseRows(entry.rowIds);
+        return true;
+      });
     } finally {
-      this.discardingIds.delete(id);
-      if (
-        !this.destroyed &&
-        this.started &&
-        this.auth.currentUser() &&
-        !this.pausedForAuth &&
-        this._pending.value.length > 0 &&
-        this.waitTimer === null
-      ) {
-        void this.drain();
-      }
+      this.discarding.delete(id);
+      // Entries behind it may have waited for the discard to finish.
+      this.kick();
     }
+    if (!discarded) return;
+    this.resetBackoff();
+    this.clearWaitTimer();
+    this.kick();
+  }
+
+  /**
+   * Applies a pulled or pushed server row, or holds it back.
+   *
+   * Used by `ErnoSyncService`. While an entry (waiting or refused) names the
+   * row, the server does not know the latest change yet: the newest version by
+   * `sync_seq` is kept, and applied once no entry names the row. A deletion is
+   * applied at once.
+   */
+  async receive(row: OutboxIncomingRow, apply: () => Promise<void>): Promise<void> {
+    await this.withRows(async () => {
+      if (!row.deleted && (await this.entries.where('rowIds').equals(row.id).count()) > 0) {
+        const held = await this.held.get(row.id);
+        if (!held || held.sync_seq <= row.sync_seq) {
+          await this.held.put({
+            id: row.id,
+            entity: row.entity,
+            sync_seq: row.sync_seq,
+            data: row.data,
+          });
+          // Without a transaction (Erno's own database), the last entry naming
+          // the row may have finished meanwhile, after looking for a held row.
+          if (!this.shared) await this.releaseRows([row.id]);
+        }
+        return;
+      }
+      await apply();
+      await this.held.delete(row.id);
+    });
+  }
+
+  /**
+   * Sets how released held rows reach the sync handlers. Used by `ErnoSyncService`.
+   */
+  setRowApplier(apply: OutboxRowApplier): void {
+    this.applyRow = apply;
+  }
+
+  /**
+   * Applies held rows no entry names any more.
+   *
+   * Used by `ErnoSyncService.start()`. Recovers rows held when the app stopped
+   * between finishing an entry and applying them.
+   */
+  async releaseHeld(): Promise<void> {
+    await this.withRows(async () => {
+      const ids = (await this.held.toCollection().primaryKeys()) as string[];
+      await this.releaseRows(ids);
+    });
   }
 
   ngOnDestroy(): void {
@@ -368,216 +508,162 @@ export class ErnoOutboxService implements OnDestroy {
 
   private handleUserChange(nextUserId: string | null): void {
     if (!nextUserId) {
-      this.loadedUserId = null;
-      this.loadGeneration++;
+      this.signedInUserId = null;
       this.pausedForAuth = false;
-      this.backoffAttempt = 0;
-      this.backoffUntil = 0;
-      this.rateLimitUntil = 0;
-      this.clearWaitTimer();
-      this.setEntries([], []);
+      this.resetWaits();
       this._status.next('paused');
       return;
     }
 
-    if (nextUserId === this.loadedUserId) {
-      // Same account re-authenticated (for example after a 401 pause) or refreshed tokens.
-      const wasPaused = this.pausedForAuth;
-      this.pausedForAuth = false;
-      if (wasPaused && this.started) {
+    if (nextUserId === this.signedInUserId) {
+      // The same person again: a renewed sign-in, or signing in after a 401
+      // pause. Only the pause is a reason to send; renewing alone is not, or a
+      // server that refuses the renewed sign-in too would be asked forever.
+      if (this.pausedForAuth) {
+        this.pausedForAuth = false;
         this.clearWaitTimer();
         void this.drain();
       }
       return;
     }
 
-    // Signed in from anonymous or switched accounts.
-    this.loadedUserId = nextUserId;
+    this.signedInUserId = nextUserId;
     this.pausedForAuth = false;
-    this.backoffAttempt = 0;
-    this.backoffUntil = 0;
-    this.rateLimitUntil = 0;
-    this.clearWaitTimer();
-    this.loadPromise = this.reloadForUser(nextUserId).then(() => {
-      this.updateRestingStatus();
-      if (this.started) {
-        void this.drain();
-      }
-    });
+    this.resetWaits();
+    void this.drain();
   }
 
-  private async handleLocalDataWiped(): Promise<void> {
-    this.loadGeneration++;
+  private async wipe(): Promise<void> {
     this.pausedForAuth = false;
-    this.backoffAttempt = 0;
-    this.backoffUntil = 0;
-    this.rateLimitUntil = 0;
-    this.clearWaitTimer();
-    this.setEntries([], []);
+    this.resetWaits();
+    if (this.shared) {
+      await Promise.all([this.entries.clear(), this.held.clear()]);
+    }
     this._status.next(this.auth.currentUser() ? 'idle' : 'paused');
   }
 
-  private reloadForUser(userId: string | null): Promise<void> {
-    if (userId !== this.loadedUserId) {
-      return this.loadPromise;
-    }
-    const gen = ++this.loadGeneration;
-    const promise = this.readEntries(userId)
-      .then(({ pending, rejected }) => {
-        if (gen !== this.loadGeneration || this.destroyed || userId !== this.loadedUserId) return;
-        this.setEntries(pending, rejected);
-      })
-      .catch(() => {
-        // Ignore database teardown errors once the service has been destroyed.
-      });
-    this.loadPromise = promise;
-    return promise;
+  /** Starts sending once the current transaction, if any, has finished. */
+  private kick(): void {
+    Dexie.ignoreTransaction(() => void this.drain());
   }
 
-  private async readEntries(
-    userId: string | null,
-  ): Promise<{ pending: OutboxEntry[]; rejected: OutboxEntry[] }> {
-    if (!userId || !this.db.outbox) {
-      return { pending: [], rejected: [] };
-    }
-    const rows = await this.db.outbox.where('userId').equals(userId).sortBy('id');
-    const pending: OutboxEntry[] = [];
-    const rejected: OutboxEntry[] = [];
-    for (const row of rows) {
-      if (row.status === 'rejected') {
-        rejected.push(row);
-      } else {
-        pending.push(row);
-      }
-    }
-    return { pending, rejected };
-  }
-
-  private setEntries(pending: OutboxEntry[], rejected: OutboxEntry[]): void {
-    this.protectedEntities.clear();
-    for (const entry of pending) {
-      if (entry.entity && entry.entityId) {
-        this.protectedEntities.add(entityKey(entry.entity, entry.entityId));
-      }
-    }
-    for (const entry of rejected) {
-      if (entry.entity && entry.entityId) {
-        this.protectedEntities.add(entityKey(entry.entity, entry.entityId));
-      }
-    }
-    this._pending.next(pending);
-    this._rejected.next(rejected);
-  }
-
-  private updateRestingStatus(): void {
-    if (this.draining) return;
-    if (!this.auth.currentUser() || this.pausedForAuth) {
-      this._status.next('paused');
-      return;
-    }
-    if (this._pending.value.length === 0) {
-      this._status.next('idle');
-      return;
-    }
-    if (!this.network.connected) {
-      this._status.next('offline');
-      return;
-    }
-    if (this.waitTimer !== null) {
-      this._status.next('waiting');
-      return;
-    }
-    this._status.next('idle');
-  }
-
+  /** Sends what is waiting. Asking again meanwhile makes it look once more. */
   private async drain(): Promise<void> {
     if (this.destroyed || !this.started) return;
-    if (this.draining) {
-      this.drainRequested = true;
-      return;
-    }
+    this.drainRequested = true;
+    if (this.draining) return;
 
     this.draining = true;
     try {
-      do {
+      while (this.drainRequested && !this.destroyed && this.started) {
         this.drainRequested = false;
-        await this.drainLoop();
-      } while (this.drainRequested && !this.destroyed && this.started);
+        try {
+          await this.oneTabAtATime(() => this.sendRun());
+        } catch (err) {
+          console.error('[ErnoOutboxService] sending failed', err);
+          this.scheduleTransientWait();
+        }
+      }
     } finally {
       this.draining = false;
     }
   }
 
-  private async drainLoop(): Promise<void> {
-    while (!this.destroyed && this.started) {
-      await this.ready();
+  /** Several tabs share the database; only one of them sends at a time. */
+  private async oneTabAtATime(work: () => Promise<void>): Promise<void> {
+    const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+    if (!locks) return work();
+    await locks.request(`${this.entries.db.name}-erno-outbox`, work);
+  }
 
-      const user = this.auth.currentUser();
-      if (!user || this.pausedForAuth) {
+  /** Sends entries until none is left or one has to wait. */
+  private async sendRun(): Promise<void> {
+    let saved = false;
+    try {
+      while (!this.destroyed && this.started) {
+        const user = this.auth.currentUser();
+        if (!user || this.pausedForAuth) {
+          this.clearWaitTimer();
+          this._status.next('paused');
+          return;
+        }
+
+        const entry = await this.nextEntry(user.id);
+        if (!this.auth.currentUser() || this.pausedForAuth) {
+          this.clearWaitTimer();
+          this._status.next('paused');
+          return;
+        }
+        if (!entry) {
+          this.clearWaitTimer();
+          this.resetBackoff();
+          this._status.next('idle');
+          return;
+        }
+
+        if (!this.network.connected) {
+          this.clearWaitTimer();
+          this._status.next('offline');
+          return;
+        }
+
+        const now = Date.now();
+        const waitDelay = Math.max(
+          0,
+          this.backoffUntil - now,
+          this.rateLimitUntil - now,
+          this.budget ? this.budget.msUntilAvailable(now) : 0,
+        );
+        if (waitDelay > 0) {
+          this._status.next('waiting');
+          this.scheduleWait(waitDelay);
+          return;
+        }
+
         this.clearWaitTimer();
-        this._status.next('paused');
-        return;
-      }
+        this._status.next('sending');
 
-      const nextEntry = this._pending.value[0];
-      if (!nextEntry || nextEntry.userId !== user.id) {
-        this.clearWaitTimer();
-        this.backoffAttempt = 0;
-        this.backoffUntil = 0;
-        this._status.next('idle');
-        return;
-      }
+        if ((await this.refreshTokenIfExpired()) === 'stop') return;
 
-      if (this.discardingIds.has(nextEntry.id)) {
-        // Wait for the in-progress discard of the head entry to finish before
-        // sending anything behind it; `discard()` resumes draining once done.
-        return;
-      }
+        // Checked right before sending: the request carries the sign-in of the moment.
+        if (this.destroyed || this.auth.currentUser()?.id !== entry.userId) {
+          this._status.next(this.auth.currentUser() ? 'idle' : 'paused');
+          return;
+        }
 
-      if (!this.network.connected) {
-        this.clearWaitTimer();
-        this._status.next('offline');
-        return;
+        const outcome = await this.sendEntry(entry);
+        if (outcome === 'sent') saved = true;
+        if (outcome === 'stop') return;
       }
-
-      const now = Date.now();
-      const budgetDelay = this.budget ? this.budget.msUntilAvailable(now) : 0;
-      const waitDelay = Math.max(
-        0,
-        this.backoffUntil - now,
-        this.rateLimitUntil - now,
-        budgetDelay,
-      );
-      if (waitDelay > 0) {
-        this._status.next('waiting');
-        this.scheduleWait(waitDelay);
-        return;
-      }
-
-      this.clearWaitTimer();
-      this._status.next('sending');
-
-      const refreshed = await this.refreshTokenIfExpired();
-      if (refreshed === 'stop') {
-        return;
-      }
-
-      // Re-verify session and entry after async refresh.
-      if (this.destroyed || this.auth.currentUser()?.id !== nextEntry.userId) {
-        this._status.next(this.auth.currentUser() ? 'idle' : 'paused');
-        return;
-      }
-      const stillPending = await this.entryStillPending(nextEntry);
-      if (!stillPending) {
-        await this.reloadForUser(this.auth.currentUser()?.id ?? null);
-        continue;
-      }
-
-      const outcome = await this.sendEntry(stillPending);
-      if (outcome === 'stop') {
-        return;
-      }
+    } finally {
+      if (saved) this._saved.next();
     }
+  }
+
+  /**
+   * The oldest waiting entry of `userId` that is not stuck.
+   *
+   * A row is stuck once an entry waiting on it (`waitsOn`, by default all its
+   * rows) is refused, being discarded, or is itself stuck: a later change to a
+   * row must never overtake an earlier one.
+   */
+  private nextEntry(userId: string): Promise<OutboxEntry | undefined> {
+    const stuck = new Set<string>();
+    return this.entries
+      .where('userId')
+      .equals(userId)
+      .filter(entry => {
+        if (
+          entry.status === 'pending' &&
+          !this.discarding.has(entry.id) &&
+          !waitsOn(entry).some(id => stuck.has(id))
+        ) {
+          return true;
+        }
+        for (const id of waitsOn(entry)) stuck.add(id);
+        return false;
+      })
+      .first();
   }
 
   private async refreshTokenIfExpired(): Promise<'ok' | 'stop'> {
@@ -592,127 +678,96 @@ export class ErnoOutboxService implements OnDestroy {
       return 'ok';
     } catch (err) {
       if (isFatalRefreshError(err)) {
-        // `refresh()` already cleared session and wiped local data.
+        // `refresh()` already cleared the session and wiped local data.
         this._status.next('paused');
         return 'stop';
       }
-      this.scheduleTransientWait(err);
+      this.scheduleTransientWait();
       return 'stop';
     }
   }
 
-  private async sendEntry(entry: OutboxEntry): Promise<'continue' | 'stop'> {
+  private async sendEntry(entry: OutboxEntry): Promise<SendOutcome> {
     const handler = this.handlers.get(entry.kind);
     this.budget?.record();
 
+    let finished!: () => void;
+    this.sending = { id: entry.id, done: new Promise<void>(resolve => (finished = resolve)) };
     try {
-      const response = await firstValueFrom(
-        this.http.request(entry.method, `${this.config.baseUrl}${entry.path}`, {
-          body: entry.body,
-          observe: 'response',
-        }),
-      );
-      return await this.completeEntry(entry, response.body, handler);
-    } catch (err) {
-      if (err instanceof HttpErrorResponse) {
-        // An error from the interceptor's `/api/auth/refresh` attempt (such as
-        // a 404 from the boot liveness server) belongs to auth recovery, never
-        // to the target outbox endpoint.
-        if (isRefreshError(err)) {
-          if (isFatalRefreshError(err)) {
-            this._status.next('paused');
-            return 'stop';
-          }
-          this.scheduleTransientWait(err);
-          return 'stop';
-        }
-        if (handler?.acceptStatuses?.includes(err.status)) {
-          return await this.completeEntry(entry, err.error, handler);
-        }
-        return await this.handleHttpError(entry, err);
+      let answer: unknown;
+      try {
+        answer = await firstValueFrom(
+          this.request(entry, handler).pipe(timeout(this.answerTimeoutMs)),
+          { defaultValue: null },
+        );
+      } catch (err) {
+        return await this.handleFailure(entry, handler, err);
       }
-
-      if (this.destroyed || this.auth.currentUser()?.id !== entry.userId) {
-        this._status.next(this.auth.currentUser() ? 'idle' : 'paused');
-        return 'stop';
-      }
-      // Non-HTTP error (for example a dropped request or unexpected transport failure).
-      await this.recordAttempt(entry, null, errorMessage(err));
-      this.scheduleTransientWait(err);
-      return 'stop';
-    }
-  }
-
-  private async completeEntry(
-    entry: OutboxEntry,
-    responseBody: unknown,
-    handler: OutboxKindHandlers | undefined,
-  ): Promise<'continue' | 'stop'> {
-    // Guard against a sign-out, wipe, or manual discard that occurred while the request was in flight.
-    if (this.destroyed || this.auth.currentUser()?.id !== entry.userId) {
-      this._status.next(this.auth.currentUser() ? 'idle' : 'paused');
-      return 'stop';
-    }
-    const current = await this.entryStillPending(entry);
-    if (!current) {
-      await this.reloadForUser(this.auth.currentUser()?.id ?? null);
-      return 'continue';
-    }
-
-    this.completingEntryId = current.id;
-    try {
-      if (handler?.onSent) {
-        try {
-          await handler.onSent(current, responseBody);
-        } catch (err) {
-          if (this.destroyed || this.auth.currentUser()?.id !== entry.userId) {
-            this._status.next(this.auth.currentUser() ? 'idle' : 'paused');
-            return 'stop';
-          }
-          await this.recordAttempt(current, null, errorMessage(err));
-          this.scheduleTransientWait(err);
-          return 'stop';
-        }
-      }
-
-      // Re-check before deleting in case sign-out happened during `onSent`.
-      if (this.destroyed || this.auth.currentUser()?.id !== entry.userId) {
-        this._status.next(this.auth.currentUser() ? 'idle' : 'paused');
-        return 'stop';
-      }
-
-      this.backoffAttempt = 0;
-      this.backoffUntil = 0;
-      await this.db.outbox.delete(entry.id);
-      await this.reloadForUser(entry.userId);
-      return 'continue';
+      return await this.complete(entry, handler, answer);
     } finally {
-      if (this.completingEntryId === current.id) {
-        this.completingEntryId = null;
-      }
+      this.sending = null;
+      finished();
     }
   }
 
-  private async handleHttpError(
+  private request(entry: OutboxEntry, handler: OutboxKindHandlers | undefined): Observable<unknown> {
+    const send = handler?.send;
+    if (send) {
+      return defer(() => {
+        const result = send(entry);
+        return isObservable(result) ? result : from(result);
+      });
+    }
+    if (!entry.method || !entry.path) {
+      return defer(() => {
+        throw new Error(`No send registered for outbox kind "${entry.kind}"`);
+      });
+    }
+    return this.http
+      .request(entry.method, `${this.baseUrl}${entry.path}`, {
+        body: entry.body,
+        observe: 'response',
+      })
+      .pipe(map(response => response.body));
+  }
+
+  private async handleFailure(
     entry: OutboxEntry,
-    err: HttpErrorResponse,
-  ): Promise<'continue' | 'stop'> {
+    handler: OutboxKindHandlers | undefined,
+    err: unknown,
+  ): Promise<SendOutcome> {
     if (this.destroyed || this.auth.currentUser()?.id !== entry.userId) {
       this._status.next(this.auth.currentUser() ? 'idle' : 'paused');
       return 'stop';
     }
 
-    const current = await this.entryStillPending(entry);
-    if (!current) {
-      await this.reloadForUser(this.auth.currentUser()?.id ?? null);
-      return 'continue';
+    if (!(err instanceof HttpErrorResponse)) {
+      // No answer: a timeout, a dropped request, or a failing custom send.
+      await this.recordAttempt(entry, null, errorMessage(err));
+      this.scheduleTransientWait();
+      return 'stop';
+    }
+
+    // An error from renewing the sign-in (such as a 404 from the boot liveness
+    // server) says nothing about the change itself.
+    if (isSignInError(err)) {
+      if (isFatalRefreshError(err)) {
+        this._status.next('paused');
+        return 'stop';
+      }
+      this.scheduleTransientWait();
+      return 'stop';
     }
 
     const status = err.status;
 
+    if (handler?.acceptStatuses?.includes(status)) {
+      return this.complete(entry, handler, err.error);
+    }
+
     if (status === 429) {
-      await this.recordAttempt(current, 429, errorMessage(err));
-      if (this.destroyed || this.auth.currentUser()?.id !== entry.userId || this.pausedForAuth) {
+      await this.recordAttempt(entry, 429, errorMessage(err));
+      if (this.destroyed || this.pausedForAuth || this.auth.currentUser()?.id !== entry.userId) {
         return 'stop';
       }
       const retryAfter = parseRetryAfterMs(err.headers?.get('Retry-After'));
@@ -724,42 +779,158 @@ export class ErnoOutboxService implements OnDestroy {
     }
 
     if (status === 401) {
-      // Interceptor already ran refresh when a refresh token existed.
-      // If refresh fatally failed, `currentUser()` is already null and wiped;
-      // otherwise pause until the next sign-in without marking refused.
+      // The interceptor already renewed the sign-in when it could. If renewing
+      // failed fatally, the session is gone and the data wiped; otherwise wait
+      // for the next sign-in, without refusing the entry.
       this.pausedForAuth = true;
       this.clearWaitTimer();
       this._status.next('paused');
       return 'stop';
     }
 
-    if (status === 0 || status === 408 || status >= 500) {
-      await this.recordAttempt(current, status || null, errorMessage(err));
-      this.scheduleTransientWait(err);
-      return 'stop';
-    }
-
-    if (status >= 400 && status < 500) {
-      // Permanently refused by the server: keep it visible and move on to the next change.
-      this.backoffAttempt = 0;
-      this.backoffUntil = 0;
-      await this.db.outbox.update(current.id, {
-        status: 'rejected',
-        attempts: current.attempts + 1,
-        lastStatus: status,
-        lastError: errorMessage(err),
-        responseBody: err.error ?? null,
-      });
-      await this.reloadForUser(entry.userId);
+    if (status >= 400 && status < 500 && status !== 408) {
+      await this.refuse(entry, err);
       return 'continue';
     }
 
-    await this.recordAttempt(current, status || null, errorMessage(err));
-    this.scheduleTransientWait(err);
+    // 0, 408, 5xx, or anything else without a clear answer.
+    await this.recordAttempt(entry, status || null, errorMessage(err));
+    this.scheduleTransientWait();
     return 'stop';
   }
 
-  private scheduleTransientWait(err: unknown): void {
+  /** Records the server's answer, removes the entry, and applies held rows it released. */
+  private async complete(
+    entry: OutboxEntry,
+    handler: OutboxKindHandlers | undefined,
+    answer: unknown,
+  ): Promise<SendOutcome> {
+    // Guard against a sign-out or wipe while the request was in flight.
+    if (this.destroyed || this.auth.currentUser()?.id !== entry.userId) {
+      this._status.next(this.auth.currentUser() ? 'idle' : 'paused');
+      return 'stop';
+    }
+
+    let completed: boolean;
+    try {
+      completed = await this.withRows(async () => {
+        const current = await this.entries.get(entry.id);
+        // Discarded, or being discarded, while the request was in flight.
+        if (
+          !current ||
+          this.discarding.has(current.id) ||
+          current.userId !== entry.userId ||
+          current.status !== 'pending'
+        ) {
+          return false;
+        }
+        await handler?.onSent?.(current, answer);
+        await this.entries.delete(current.id);
+        await this.releaseRows(current.rowIds);
+        return true;
+      });
+    } catch (err) {
+      if (this.destroyed || this.auth.currentUser()?.id !== entry.userId) {
+        this._status.next(this.auth.currentUser() ? 'idle' : 'paused');
+        return 'stop';
+      }
+      await this.recordAttempt(entry, null, errorMessage(err));
+      this.scheduleTransientWait();
+      return 'stop';
+    }
+
+    this.resetBackoff();
+    return completed ? 'sent' : 'continue';
+  }
+
+  private async refuse(entry: OutboxEntry, err: HttpErrorResponse): Promise<void> {
+    this.resetBackoff();
+    if (this.discarding.has(entry.id)) return;
+    // `modify` changes nothing when the entry was discarded or wiped meanwhile;
+    // writing the whole entry back would bring it back.
+    let firstTime = false;
+    let refused: OutboxEntry | null = null;
+    await this.entries
+      .where('id')
+      .equals(entry.id)
+      .filter(current => current.status === 'pending' && current.userId === entry.userId)
+      .modify(current => {
+        firstTime = !current.reported;
+        current.status = 'rejected';
+        current.reported = true;
+        current.attempts += 1;
+        current.lastStatus = err.status;
+        current.lastError = errorMessage(err);
+        current.responseBody = err.error ?? null;
+        refused = { ...current };
+      });
+    if (refused && firstTime) this._refused.next(refused);
+  }
+
+  /**
+   * Applies the held version of each row no entry names any more.
+   *
+   * Runs inside the caller's `withRows`. A row whose entity has no sync
+   * handler stays held.
+   */
+  private async releaseRows(rowIds: string[]): Promise<void> {
+    if (!this.applyRow) return;
+    for (const id of rowIds) {
+      const held = await this.held.get(id);
+      if (!held) continue;
+      if ((await this.entries.where('rowIds').equals(id).count()) > 0) continue;
+      let applied: boolean;
+      try {
+        applied = await this.applyRow(held);
+      } catch (err) {
+        // The handler refused this version. It stays held, and the entry that
+        // released it still counts as sent: sending it again would only earn a
+        // refusal for a change the server already has.
+        console.error('[ErnoOutboxService] applying a held row failed', err);
+        continue;
+      }
+      // A newer version may have been held while this one was being applied.
+      if (applied) {
+        await this.held
+          .where('id')
+          .equals(id)
+          .filter(row => row.sync_seq === held.sync_seq)
+          .delete();
+      }
+    }
+  }
+
+  /**
+   * Runs `work` in one transaction over every table of the app's database when
+   * the outbox lives there; joins the transaction already open on it.
+   *
+   * With the outbox in Erno's own database there is no transaction: the steps
+   * are ordered so stopping between them is recovered (entries are sent again,
+   * held rows are released at the next start).
+   */
+  private withRows<T>(work: () => Promise<T>): Promise<T> {
+    if (!this.shared) return work();
+    const db = this.entries.db;
+    if (Dexie.currentTransaction?.db === db) return work();
+    return db.transaction('rw', db.tables, work);
+  }
+
+  private async recordAttempt(
+    entry: OutboxEntry,
+    lastStatus: number | null,
+    lastError: string,
+  ): Promise<void> {
+    await this.entries
+      .where('id')
+      .equals(entry.id)
+      .modify(current => {
+        current.attempts += 1;
+        current.lastStatus = lastStatus;
+        current.lastError = lastError;
+      });
+  }
+
+  private scheduleTransientWait(): void {
     if (this.destroyed || !this.auth.currentUser() || this.pausedForAuth) {
       return;
     }
@@ -768,42 +939,10 @@ export class ErnoOutboxService implements OnDestroy {
       this._status.next('offline');
       return;
     }
-
-    let delay: number;
-    if (err instanceof HttpErrorResponse && err.status === 429) {
-      const retryAfter = parseRetryAfterMs(err.headers?.get('Retry-After'));
-      delay = retryAfter !== null ? retryAfter : nextDelayMs(++this.backoffAttempt);
-      this.rateLimitUntil = Date.now() + delay;
-    } else {
-      delay = nextDelayMs(++this.backoffAttempt);
-      this.backoffUntil = Date.now() + delay;
-    }
-
+    const delay = nextDelayMs(++this.backoffAttempt);
+    this.backoffUntil = Date.now() + delay;
     this._status.next('waiting');
     this.scheduleWait(delay);
-  }
-
-  private async recordAttempt(
-    entry: OutboxEntry,
-    lastStatus: number | null,
-    lastError: string,
-  ): Promise<void> {
-    if (!this.db.outbox) return;
-    await this.db.outbox.update(entry.id, {
-      attempts: entry.attempts + 1,
-      lastStatus,
-      lastError,
-    });
-    await this.reloadForUser(entry.userId);
-  }
-
-  private async entryStillPending(entry: OutboxEntry): Promise<OutboxEntry | null> {
-    if (!this.db.outbox || this.discardingIds.has(entry.id)) return null;
-    const latest = await this.db.outbox.get(entry.id);
-    if (!latest || latest.userId !== entry.userId || latest.status !== 'pending') {
-      return null;
-    }
-    return latest;
   }
 
   private scheduleWait(delayMs: number): void {
@@ -821,14 +960,27 @@ export class ErnoOutboxService implements OnDestroy {
       this.waitTimer = null;
     }
   }
+
+  private resetBackoff(): void {
+    this.backoffAttempt = 0;
+    this.backoffUntil = 0;
+  }
+
+  private resetWaits(): void {
+    this.resetBackoff();
+    this.rateLimitUntil = 0;
+    this.clearWaitTimer();
+  }
 }
 
-function isRefreshError(err: HttpErrorResponse): boolean {
-  return Boolean(err.url?.includes('/api/auth/refresh'));
+/** The rows whose earlier entries `entry` waits for. */
+function waitsOn(entry: OutboxEntry): string[] {
+  return entry.waitsOn ?? entry.rowIds;
 }
 
-function entityKey(entity: string, entityId: string): string {
-  return `${entity}\0${entityId}`;
+/** Renewing the sign-in failed. It says nothing about the change. */
+function isSignInError(err: HttpErrorResponse): boolean {
+  return Boolean(err.url?.includes('/api/auth/'));
 }
 
 function errorMessage(err: unknown): string {

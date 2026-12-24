@@ -47,7 +47,7 @@ When the app returns to the foreground (see [`ErnoAppStateService`](/app/realtim
 
 ## Protecting unsent local changes
 
-When `ErnoOutboxService` holds a waiting or refused change for `(entity, id)`, `ErnoSyncService` skips incoming delta rows and realtime push events for that row so older server snapshots cannot overwrite local edits. The sync cursor still advances to `next_since`, and the outbox's `onSent` handler writes the server's final row once the change succeeds.
+Every pulled row and owned push event goes through `ErnoOutboxService`. While an outbox entry (waiting or refused) names the row in its `rowIds`, the server doesn't know the latest local change yet, so the outbox **holds the row back** instead of applying it: it keeps the newest held version by `sync_seq`, and hands it to your handler once no entry names the row. A deletion is applied at once, even while entries wait. The sync cursor still advances to `next_since`, because the held version is stored. Your handler still decides whether a newer local version wins. When the outbox lives in your app's database, the handler runs inside a transaction of that database and may only use it. See [Outbox](/app/outbox/#held-server-rows).
 
 Delta pulls also count toward the shared per-minute request budget configured on `ErnoConfig.outbox`. See [Outbox](/app/outbox/).
 

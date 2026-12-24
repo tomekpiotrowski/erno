@@ -22,8 +22,8 @@ The overlay is a Nocturne panel docked to the bottom-right. A health dot in the 
 | **Status** | Network, WebSocket, sync (with the last pull error), outbox status and counts, API liveness, and queue counts. **Re-sync** pulls every entity. **simulate offline** drives `ErnoNetworkService` so sync and the socket take the offline path without Chrome’s network panel. |
 | **Auth** | Current user, access-token expiry / `ver` claim, refresh-token presence (never the raw secret). Sign in as the `erno dev` seed user (`dev@example.com` / `password` — editable because projects override `[seed]`), logout, force refresh, **drop access** (deletes `erno_access_token` so the interceptor’s 401 path can be exercised), copy user id. |
 | **Sync** | One row per registered entity (`lastSyncSeq`, last pull, last error). **reset cursor** writes seq 0 and pulls. Live log of the last 30 push events. |
-| **Outbox** | Current outbox status (`idle`, `sending`, `waiting`, `offline`, `paused`), refused changes (with HTTP status, error message, response body, **retry**, and **discard**), and pending changes in order. |
-| **Data** | Local Dexie databases. `provideErno` registers the `erno` DB (`syncMeta`, `outbox`, `meta`). Apps attach their own stores with `registerDevtoolsDatabase(db)`. Browse tables, filter JSON rows, copy a row, export a table as a JSON file, wipe a table or the whole database (local only). |
+| **Outbox** | Current outbox status (`idle`, `sending`, `waiting`, `offline`, `paused`), refused changes (with HTTP status, error message, response body, the rows they name, **retry**, and **discard**), and pending changes in order. |
+| **Data** | Local Dexie databases. `provideErno` registers the `erno` DB (`syncMeta`, `outbox`, `outboxHeld`, `meta`). Apps attach their own stores with `registerDevtoolsDatabase(db)`. Browse tables, filter JSON rows, copy a row, export a table as a JSON file, wipe a table or the whole database (local only). |
 | **Emails** | Mock emails captured when the API uses `email.type = "mock"`; newest first, unread until opened. Verification mails get a **verify** button that calls `ErnoAuthService.verifyEmail`; password-reset mails open the reset URL. |
 | **Jobs** | Recent jobs grouped by type, with run counts, filters (`all` / `attention` / `failed`), expand for individual runs, and **retry** on a failed job |
 
@@ -33,7 +33,7 @@ Visibility is gated by Angular’s `isDevMode()` so production builds do not sho
 
 ### Registering an app Dexie
 
-`ErnoDatabaseService` only holds sync cursors, the outbox queue, and local ownership metadata. Domain rows live in the app’s own Dexie. Register that instance so it appears on the Data tab:
+`ErnoDatabaseService` only holds sync cursors, the outbox queue (unless the app keeps it in its own database), and local ownership metadata. Domain rows live in the app’s own Dexie. Register that instance so it appears on the Data tab:
 
 ```typescript
 import { registerDevtoolsDatabase } from 'erno-angular';

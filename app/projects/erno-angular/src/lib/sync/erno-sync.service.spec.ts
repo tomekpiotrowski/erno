@@ -7,7 +7,7 @@ import { of } from 'rxjs';
 import { ERNO_CONFIG } from '../erno.config';
 import { ErnoAuthService } from '../auth/erno-auth.service';
 import { ErnoDatabaseService } from './erno-database.service';
-import { ErnoOutboxService } from './erno-outbox.service';
+import { ErnoOutboxService, OutboxIncomingRow, OutboxRowApplier } from './erno-outbox.service';
 import { ErnoRequestBudgetService } from './erno-request-budget.service';
 import { ErnoRealtimeService, SyncPushEvent } from '../realtime/erno-realtime.service';
 import { ErnoAppStateService } from '../app-state/erno-app-state.service';
@@ -46,9 +46,14 @@ describe('ErnoSyncService', () => {
     refresh: Mock;
   };
   let outboxStub: {
-    ready: Mock;
-    hasPending: Mock;
+    receive: Mock;
+    setRowApplier: Mock;
+    releaseHeld: Mock;
   };
+  /** Row IDs the outbox stub holds back instead of applying. */
+  let heldIds: Set<string>;
+  /** What the sync service handed the outbox stub to apply released rows. */
+  let rowApplier: OutboxRowApplier;
   let budgetStub: {
     record: Mock;
   };
@@ -71,9 +76,22 @@ describe('ErnoSyncService', () => {
       refreshToken: 'refresh',
       refresh: vi.fn().mockName('refresh').mockReturnValue(of({ access_token: 'tok' })),
     };
+    heldIds = new Set();
     outboxStub = {
-      ready: vi.fn().mockName('ready').mockResolvedValue(undefined),
-      hasPending: vi.fn().mockName('hasPending').mockReturnValue(false),
+      receive: vi
+        .fn()
+        .mockName('receive')
+        .mockImplementation(async (row: OutboxIncomingRow, apply: () => Promise<void>) => {
+          if (!row.deleted && heldIds.has(row.id)) return;
+          await apply();
+        }),
+      setRowApplier: vi
+        .fn()
+        .mockName('setRowApplier')
+        .mockImplementation((apply: OutboxRowApplier) => {
+          rowApplier = apply;
+        }),
+      releaseHeld: vi.fn().mockName('releaseHeld').mockResolvedValue(undefined),
     };
     budgetStub = {
       record: vi.fn().mockName('record'),
@@ -359,9 +377,9 @@ describe('ErnoSyncService', () => {
     http.expectNone(DELTA_URL);
   });
 
-  it('skips delta rows with pending or refused outbox entries while still advancing the cursor', async () => {
+  it('hands delta rows to the outbox, which holds some back, and still advances the cursor', async () => {
     const applied: string[] = [];
-    outboxStub.hasPending.mockImplementation((entity: string, id: string) => entity === 'todos' && id === 'pending-1');
+    heldIds.add('pending-1');
     registerTodo(async item => {
       applied.push(item.id);
     });
@@ -374,20 +392,43 @@ describe('ErnoSyncService', () => {
         items: [
           { id: 'pending-1', sync_seq: 1, deleted_at: null, title: 'server version' },
           { id: 'clean-2', sync_seq: 2, deleted_at: null, title: 'clean version' },
+          { id: 'gone-3', sync_seq: 3, deleted_at: '2026-01-01T00:00:00Z' },
         ],
-        next_since: 2,
+        next_since: 3,
       });
     await pull;
 
-    expect(outboxStub.ready).toHaveBeenCalled();
-    expect(applied).toEqual(['clean-2']);
-    expect(dbStub.setLastSyncSeq).toHaveBeenCalledWith('todos', 2);
+    expect(applied).toEqual(['clean-2', 'gone-3']);
+    expect(outboxStub.receive.mock.calls.map(([row]) => row)).toEqual([
+      {
+        entity: 'todos',
+        id: 'pending-1',
+        sync_seq: 1,
+        deleted: false,
+        data: { id: 'pending-1', sync_seq: 1, deleted_at: null, title: 'server version' },
+      },
+      {
+        entity: 'todos',
+        id: 'clean-2',
+        sync_seq: 2,
+        deleted: false,
+        data: { id: 'clean-2', sync_seq: 2, deleted_at: null, title: 'clean version' },
+      },
+      {
+        entity: 'todos',
+        id: 'gone-3',
+        sync_seq: 3,
+        deleted: true,
+        data: { id: 'gone-3', sync_seq: 3, deleted_at: '2026-01-01T00:00:00Z' },
+      },
+    ]);
+    expect(dbStub.setLastSyncSeq).toHaveBeenCalledWith('todos', 3);
     expect(budgetStub.record).toHaveBeenCalledTimes(1);
   });
 
-  it('skips realtime push events for rows with pending or refused outbox entries', async () => {
+  it('hands realtime push events to the outbox, which holds some back', async () => {
     const applied: string[] = [];
-    outboxStub.hasPending.mockImplementation((entity: string, id: string) => entity === 'todos' && id === 'pending-1');
+    heldIds.add('pending-1');
     registerTodo(async item => {
       applied.push(item.id);
     });
@@ -416,5 +457,55 @@ describe('ErnoSyncService', () => {
     await flush();
 
     expect(applied).toEqual(['clean-2']);
+    expect(outboxStub.receive).toHaveBeenCalledTimes(2);
+  });
+
+  it('applies rows the outbox releases through the registered handler', async () => {
+    const applied: SyncPushEvent[] = [];
+    registerTodo(async item => {
+      applied.push(item as SyncPushEvent);
+    });
+
+    expect(outboxStub.setRowApplier).toHaveBeenCalledTimes(1);
+    await expect(
+      rowApplier({ id: 'held-1', entity: 'todos', sync_seq: 9, data: { id: 'held-1' } }),
+    ).resolves.toBe(true);
+    expect(applied).toEqual([
+      { entity: 'todos', id: 'held-1', sync_seq: 9, deleted: false, data: { id: 'held-1' } },
+    ]);
+  });
+
+  it('leaves a released row with the outbox when its entity has no handler', async () => {
+    await expect(
+      rowApplier({ id: 'held-1', entity: 'unknown', sync_seq: 9, data: {} }),
+    ).resolves.toBe(false);
+  });
+
+  it('releases rows held from an earlier run before the first pull', async () => {
+    registerTodo();
+    let pulled = false;
+    outboxStub.releaseHeld.mockImplementation(async () => {
+      expect(pulled).toBe(false);
+    });
+
+    const started = service.start();
+    await flush();
+    pulled = true;
+    http.expectOne(r => r.url === DELTA_URL).flush(emptyDelta());
+    await started;
+
+    expect(outboxStub.releaseHeld).toHaveBeenCalledTimes(1);
+  });
+
+  it('still pulls when releasing held rows fails', async () => {
+    registerTodo();
+    outboxStub.releaseHeld.mockRejectedValue(new Error('disk full'));
+
+    const started = service.start();
+    await flush();
+    http.expectOne(r => r.url === DELTA_URL).flush(emptyDelta());
+    await started;
+
+    expect(outboxStub.releaseHeld).toHaveBeenCalledTimes(1);
   });
 });
