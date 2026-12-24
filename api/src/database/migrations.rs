@@ -20,6 +20,7 @@ mod m20260727_031500_add_last_active_at_to_users;
 mod m20260806_120000_oauth_and_nullable_password;
 mod m20260813_120000_create_email_messages;
 mod m20260813_122000_admin_count_indexes;
+mod m20261224_000001_add_refresh_token_grace_columns;
 
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
@@ -45,6 +46,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260806_120000_oauth_and_nullable_password::Migration),
             Box::new(m20260813_120000_create_email_messages::Migration),
             Box::new(m20260813_122000_admin_count_indexes::Migration),
+            Box::new(m20261224_000001_add_refresh_token_grace_columns::Migration),
         ]
     }
 }

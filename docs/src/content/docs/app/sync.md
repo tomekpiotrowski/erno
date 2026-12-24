@@ -43,7 +43,11 @@ async ngOnInit() {
 
 When the app returns to the foreground (see [`ErnoAppStateService`](/app/realtime/#app-state)), `ErnoSyncService` automatically calls `pullDelta()` to pick up anything that changed while the app was suspended and the WebSocket was closed. The realtime socket itself is reconnected by [`ErnoRealtimeService`](/app/realtime/).
 
-`pullDelta()` is guarded against overlap, so a resume that lands during an in-flight pull reuses the existing request rather than issuing a second one.
+`pullDelta()` is guarded against overlap within the same session, so a resume that lands during an in-flight pull reuses the existing request rather than issuing a second one.
+
+## Sign-out and account switching
+
+When the signed-in user signs out (in this tab or another) or switches accounts, `ErnoSyncService` cancels any in-flight delta pull right away and stops applying rows or updating `lastSyncSeq`. Realtime push events that arrive once signed out are ignored as well. If someone signs in while an older pull is still finishing a handler call, `pullDelta()` waits for the cancelled pull to wind down and then runs a fresh pull for the new session rather than returning the old promise. Routine token renewals for the same user do not interrupt an in-flight pull.
 
 ## Protecting unsent local changes
 

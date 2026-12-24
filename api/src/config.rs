@@ -145,6 +145,12 @@ pub struct AuthConfig {
     /// Refresh token TTL in days. Default: 30.
     #[serde(default = "default_refresh_token_days")]
     pub refresh_token_days: u64,
+    /// Grace window in seconds during which a just-replaced refresh token stays accepted.
+    ///
+    /// A lost renewal reply or two tabs renewing at once must not end a healthy sign-in.
+    /// Default: 60.
+    #[serde(default = "default_refresh_grace_seconds")]
+    pub refresh_grace_seconds: u64,
     /// Social login providers. Absent or incomplete entries are treated as disabled.
     #[serde(default)]
     pub oauth: OauthConfig,
@@ -200,6 +206,10 @@ const fn default_access_token_minutes() -> u64 {
 
 const fn default_refresh_token_days() -> u64 {
     30
+}
+
+const fn default_refresh_grace_seconds() -> u64 {
+    60
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

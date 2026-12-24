@@ -540,6 +540,16 @@ describe('ErnoOutboxService', () => {
       expect(latestStatus).toBe('paused');
     });
 
+    it('ignores incoming rows once the user is signed out', async () => {
+      const apply = vi.fn().mockResolvedValue(undefined);
+      auth.setUser(null);
+
+      await service.receive(incoming('t1', 4), apply);
+
+      expect(apply).not.toHaveBeenCalled();
+      expect(await held().count()).toBe(0);
+    });
+
     it('survives a reload with waiting and refused entries intact', async () => {
       setup({ reuse: true, outboxConfig: { retryRefusedAtStart: false } });
       await save('/api/todos/bad', ['bad']);

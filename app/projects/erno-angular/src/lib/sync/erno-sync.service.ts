@@ -1,7 +1,7 @@
 import { Inject, Injectable, OnDestroy, Optional } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
-import { BehaviorSubject, Subscription, firstValueFrom } from 'rxjs';
-import { filter } from 'rxjs/operators';
+import { BehaviorSubject, Subject, Subscription, firstValueFrom } from 'rxjs';
+import { distinctUntilChanged, filter, map, skip, takeUntil } from 'rxjs/operators';
 import { ERNO_CONFIG, ErnoConfig } from '../erno.config';
 import { ErnoAuthService, jwtAccessTokenExpired } from '../auth/erno-auth.service';
 import { ErnoDatabaseService } from './erno-database.service';
@@ -77,7 +77,11 @@ export class ErnoSyncService implements OnDestroy {
   private entityErrors = new Map<string, string>();
   private entityPullAt = new Map<string, number>();
   private started = false;
-  private pullInFlight: Promise<void> | null = null;
+  private destroyed = false;
+  /** Incremented whenever the signed-in account changes or ends, cancelling stale pulls. */
+  private sessionGeneration = 0;
+  private sessionChanged$ = new Subject<void>();
+  private pullInFlight: { generation: number; promise: Promise<void> } | null = null;
   private subscriptions = new Subscription();
 
   get isStarted(): boolean {
@@ -98,6 +102,28 @@ export class ErnoSyncService implements OnDestroy {
     // Rows held back while an outbox entry named them come back here once no
     // entry names them any more.
     this.outbox?.setRowApplier(row => this.applyHeld(row));
+    // Stop any in-flight pull the moment the signed-in user signs out or
+    // switches accounts, without reacting to routine token renewals for the same user.
+    if (this.auth.currentUser$) {
+      this.subscriptions.add(
+        this.auth.currentUser$
+          .pipe(
+            map(user => user?.id ?? null),
+            distinctUntilChanged(),
+            skip(1),
+          )
+          .subscribe(userId => {
+            this.sessionGeneration++;
+            this.sessionChanged$.next();
+            if (!userId) {
+              this._lastError.next(null);
+              this.entityErrors.clear();
+              this.entityPullAt.clear();
+              this._status.next('idle');
+            }
+          }),
+      );
+    }
     // On foreground resume the realtime socket reconnects on its own; pull a
     // delta to catch up on anything missed while the app was backgrounded.
     this.subscriptions.add(
@@ -158,15 +184,38 @@ export class ErnoSyncService implements OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
+    this.sessionGeneration++;
+    this.sessionChanged$.next();
+    this.sessionChanged$.complete();
     this.subscriptions.unsubscribe();
   }
 
   pullDelta(): Promise<void> {
-    if (this.pullInFlight) return this.pullInFlight;
-    this.pullInFlight = this.doPullDelta().finally(() => {
-      this.pullInFlight = null;
+    const generation = this.sessionGeneration;
+    if (this.pullInFlight && this.pullInFlight.generation === generation) {
+      return this.pullInFlight.promise;
+    }
+
+    const previous = this.pullInFlight?.promise ?? null;
+    const run = (async () => {
+      if (previous) {
+        // The older pull belongs to a previous session and has already been
+        // cancelled; wait for any active handler call to settle before starting.
+        await previous.catch(() => undefined);
+      }
+      if (this.destroyed || this.sessionGeneration !== generation) return;
+      await this.doPullDelta(generation);
+    })();
+
+    const entry = { generation, promise: run };
+    this.pullInFlight = entry;
+    void run.finally(() => {
+      if (this.pullInFlight === entry) {
+        this.pullInFlight = null;
+      }
     });
-    return this.pullInFlight;
+    return run;
   }
 
   /** Registered entities with cursor, last pull, and last error. */
@@ -188,58 +237,102 @@ export class ErnoSyncService implements OnDestroy {
   async resetCursor(entity: string): Promise<void> {
     // An in-flight pull already captured `since` and will write `next_since`
     // when it finishes — wait it out, then zero, then pull from 0.
-    if (this.pullInFlight) await this.pullInFlight;
+    const generation = this.sessionGeneration;
+    if (this.pullInFlight) await this.pullInFlight.promise;
+    if (this.destroyed || this.sessionGeneration !== generation) return;
     await this.db.setLastSyncSeq(entity, 0);
+    if (this.destroyed || this.sessionGeneration !== generation) return;
     this.entityErrors.delete(entity);
     await this.pullDelta();
   }
 
-  private async doPullDelta(): Promise<void> {
+  private currentUserId(): string | null {
+    if (typeof this.auth.currentUser === 'function') {
+      return this.auth.currentUser()?.id ?? null;
+    }
+    // Minimal test stubs without `currentUser` signal fall back to token presence.
+    return this.auth.accessToken || this.auth.refreshToken ? '__stub__' : null;
+  }
+
+  private isSessionCurrent(generation: number, pullUserId: string): boolean {
+    return (
+      !this.destroyed &&
+      this.sessionGeneration === generation &&
+      this.currentUserId() === pullUserId
+    );
+  }
+
+  private async doPullDelta(generation: number): Promise<void> {
+    const pullUserId = this.currentUserId();
+    if (!pullUserId) {
+      return;
+    }
     if (!this.network.connected) {
       this._status.next('offline');
       return;
     }
     if (jwtAccessTokenExpired(this.auth.accessToken) && this.auth.refreshToken) {
       try {
-        await firstValueFrom(this.auth.refresh());
+        await firstValueFrom(
+          this.auth.refresh().pipe(takeUntil(this.sessionChanged$)),
+          { defaultValue: null },
+        );
       } catch {
         // Non-fatal: continue and let the GET 401 if we still cannot auth.
       }
+      if (!this.isSessionCurrent(generation, pullUserId)) return;
     }
     this._status.next('syncing');
     try {
       for (const [entity, reg] of this.entityHandlers) {
+        if (!this.isSessionCurrent(generation, pullUserId)) return;
         try {
           const since = await this.db.getLastSyncSeq(entity);
+          if (!this.isSessionCurrent(generation, pullUserId)) return;
           this.budget?.record();
           const response = await firstValueFrom(
-            this.http.get<SyncDeltaResponse>(`${this.config.baseUrl}${reg.deltaPath}`, {
-              params: { since },
-            }),
+            this.http
+              .get<SyncDeltaResponse>(`${this.config.baseUrl}${reg.deltaPath}`, {
+                params: { since },
+              })
+              .pipe(takeUntil(this.sessionChanged$)),
+            { defaultValue: null },
           );
+          if (!response || !this.isSessionCurrent(generation, pullUserId)) return;
 
           for (const row of response.items) {
-            await this.apply(reg, {
-              entity,
-              id: row.id,
-              sync_seq: row.sync_seq,
-              deleted: row.deleted_at != null,
-              data: row,
-            });
+            if (!this.isSessionCurrent(generation, pullUserId)) return;
+            await this.apply(
+              reg,
+              {
+                entity,
+                id: row.id,
+                sync_seq: row.sync_seq,
+                deleted: row.deleted_at != null,
+                data: row,
+              },
+              () => this.isSessionCurrent(generation, pullUserId),
+              pullUserId,
+            );
           }
+          if (!this.isSessionCurrent(generation, pullUserId)) return;
           await this.db.setLastSyncSeq(entity, response.next_since);
+          if (!this.isSessionCurrent(generation, pullUserId)) return;
           this.entityErrors.delete(entity);
           this.entityPullAt.set(entity, Date.now());
         } catch (err) {
+          if (!this.isSessionCurrent(generation, pullUserId)) return;
           const msg = pullErrorMessage(err);
           this.entityErrors.set(entity, msg);
           this._lastError.next(`${entity}: ${msg}`);
           throw err;
         }
       }
+      if (!this.isSessionCurrent(generation, pullUserId)) return;
       this._lastError.next(null);
       this._status.next('synced');
     } catch (err) {
+      if (!this.isSessionCurrent(generation, pullUserId)) return;
       this._status.next(this.network.connected ? 'error' : 'offline');
       if (!this._lastError.value) {
         this._lastError.next(pullErrorMessage(err));
@@ -254,13 +347,24 @@ export class ErnoSyncService implements OnDestroy {
    * instead, and hands it over once no entry names the row. The cursor still
    * moves on, because the held version is stored.
    */
-  private apply(reg: EntityRegistration, item: SyncDeltaItem): Promise<void> {
-    if (!this.outbox) return reg.handler(item);
-    return this.outbox.receive(item, () => reg.handler(item));
+  private apply(
+    reg: EntityRegistration,
+    item: SyncDeltaItem,
+    isStillCurrent?: () => boolean,
+    userId?: string,
+  ): Promise<void> {
+    const runHandler = async (): Promise<void> => {
+      if (isStillCurrent && !isStillCurrent()) return;
+      await reg.handler(item);
+    };
+    if (!this.outbox) return runHandler();
+    const expectedUserId = userId && userId !== '__stub__' ? userId : undefined;
+    return this.outbox.receive(item, runHandler, expectedUserId);
   }
 
   /** Applies a row the outbox held back. False when its entity has no handler. */
   private async applyHeld(row: OutboxHeldRow): Promise<boolean> {
+    if (this.destroyed || !this.currentUserId()) return false;
     const reg = this.entityHandlers.get(row.entity);
     if (!reg) return false;
     await reg.handler({
@@ -277,21 +381,30 @@ export class ErnoSyncService implements OnDestroy {
     // Share-only pushes belong to ErnoSharedViewService, never the private
     // per-user IndexedDB store.
     if (event.owned === false) return;
+    const generation = this.sessionGeneration;
+    const pushUserId = this.currentUserId();
+    if (!pushUserId) return;
     const reg = this.entityHandlers.get(event.entity);
     if (!reg) return;
     try {
-      await this.apply(reg, {
-        entity: event.entity,
-        id: event.id,
-        sync_seq: event.sync_seq,
-        deleted: event.deleted,
-        data: event.data,
-      });
+      await this.apply(
+        reg,
+        {
+          entity: event.entity,
+          id: event.id,
+          sync_seq: event.sync_seq,
+          deleted: event.deleted,
+          data: event.data,
+        },
+        () => this.isSessionCurrent(generation, pushUserId),
+        pushUserId,
+      );
       // Do not advance `lastSyncSeq` from ephemeral pushes: `erno_sync_clock`
       // is global across all users and entities, so advancing the durable delta
       // cursor on push would skip any missed push or late-arriving row. The
       // durable cursor advances solely through `doPullDelta()`.
     } catch (err) {
+      if (!this.isSessionCurrent(generation, pushUserId)) return;
       const msg = pullErrorMessage(err);
       this.entityErrors.set(event.entity, msg);
       this._lastError.next(`${event.entity}: ${msg}`);

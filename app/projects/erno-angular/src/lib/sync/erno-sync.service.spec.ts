@@ -1,11 +1,10 @@
 import type { Mock } from 'vitest';
 import { TestBed } from '@angular/core/testing';
-import { provideHttpClient } from '@angular/common/http';
+import { BehaviorSubject, Subject, of, throwError } from 'rxjs';
+import { HttpClient, HttpErrorResponse, provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
-import { Subject } from 'rxjs';
-import { of } from 'rxjs';
 import { ERNO_CONFIG } from '../erno.config';
-import { ErnoAuthService } from '../auth/erno-auth.service';
+import { AuthUser, ErnoAuthService } from '../auth/erno-auth.service';
 import { ErnoDatabaseService } from './erno-database.service';
 import { ErnoOutboxService, OutboxIncomingRow, OutboxRowApplier } from './erno-outbox.service';
 import { ErnoRequestBudgetService } from './erno-request-budget.service';
@@ -507,5 +506,320 @@ describe('ErnoSyncService', () => {
     await started;
 
     expect(outboxStub.releaseHeld).toHaveBeenCalledTimes(1);
+  });
+
+  describe('sign-out and account switching', () => {
+    const USER_1: AuthUser = { id: 'user-1', email: 'u1@example.com' };
+    const USER_2: AuthUser = { id: 'user-2', email: 'u2@example.com' };
+
+    let currentUser$: BehaviorSubject<AuthUser | null>;
+    let sessionAuthStub: {
+      accessToken: string | null;
+      refreshToken: string | null;
+      currentUser$: BehaviorSubject<AuthUser | null>;
+      currentUser: () => AuthUser | null;
+      refresh: Mock;
+      setUser: (user: AuthUser | null) => void;
+    };
+    let sessionSync: ErnoSyncService;
+
+    beforeEach(() => {
+      TestBed.resetTestingModule();
+      currentUser$ = new BehaviorSubject<AuthUser | null>(USER_1);
+      sessionAuthStub = {
+        accessToken: 'tok-u1',
+        refreshToken: 'ref-u1',
+        currentUser$,
+        currentUser: () => currentUser$.value,
+        refresh: vi.fn().mockName('refresh').mockReturnValue(of({ access_token: 'tok-u1' })),
+        setUser: (user: AuthUser | null) => {
+          sessionAuthStub.accessToken = user ? `tok-${user.id}` : null;
+          sessionAuthStub.refreshToken = user ? `ref-${user.id}` : null;
+          currentUser$.next(user);
+        },
+      };
+      realtimeEvents = new Subject<SyncPushEvent>();
+      realtimeConnected = new Subject<boolean>();
+      connectSpy = vi.fn().mockName('connect');
+      dbStub = {
+        getLastSyncSeq: vi.fn().mockName('getLastSyncSeq').mockResolvedValue(0),
+        setLastSyncSeq: vi.fn().mockName('setLastSyncSeq').mockResolvedValue(undefined),
+      };
+      outboxStub = {
+        receive: vi
+          .fn()
+          .mockName('receive')
+          .mockImplementation(async (_row: OutboxIncomingRow, apply: () => Promise<void>) => {
+            await apply();
+          }),
+        setRowApplier: vi.fn().mockName('setRowApplier'),
+        releaseHeld: vi.fn().mockName('releaseHeld').mockResolvedValue(undefined),
+      };
+      budgetStub = { record: vi.fn().mockName('record') };
+
+      TestBed.configureTestingModule({
+        providers: [
+          provideHttpClient(),
+          provideHttpClientTesting(),
+          { provide: ERNO_CONFIG, useValue: { baseUrl: 'http://api', wsUrl: 'ws://api/ws' } },
+          { provide: ErnoDatabaseService, useValue: dbStub },
+          {
+            provide: ErnoRealtimeService,
+            useValue: {
+              events$: realtimeEvents.asObservable(),
+              connected$: realtimeConnected.asObservable(),
+              connect: connectSpy,
+            },
+          },
+          { provide: ErnoAuthService, useValue: sessionAuthStub },
+          { provide: ErnoOutboxService, useValue: outboxStub },
+          { provide: ErnoRequestBudgetService, useValue: budgetStub },
+          ErnoAppStateService,
+          ErnoNetworkService,
+          ErnoSyncService,
+        ],
+      });
+      http = TestBed.inject(HttpTestingController);
+      sessionSync = TestBed.inject(ErnoSyncService);
+    });
+
+    it('cancels an in-flight pull on sign-out without applying rows or writing lastSyncSeq', async () => {
+      const applied: string[] = [];
+      sessionSync.register('todos', DELTA_PATH, async item => {
+        applied.push(item.id);
+      });
+
+      const pull = sessionSync.pullDelta();
+      await flush();
+      const req = http.expectOne(r => r.url === DELTA_URL);
+
+      sessionAuthStub.setUser(null);
+      await pull;
+
+      expect(req.cancelled).toBe(true);
+      expect(applied).toEqual([]);
+      expect(dbStub.setLastSyncSeq).not.toHaveBeenCalled();
+
+      let status = '';
+      sessionSync.status$.subscribe(s => (status = s));
+      expect(status).toBe('idle');
+    });
+
+    it('stops remaining rows and skips setLastSyncSeq when sign-out happens while a handler is awaiting', async () => {
+      const applied: string[] = [];
+      let finishRow1!: () => void;
+      sessionSync.register('todos', DELTA_PATH, async item => {
+        applied.push(item.id);
+        if (item.id === 'row-1') {
+          await new Promise<void>(resolve => (finishRow1 = resolve));
+        }
+      });
+
+      const pull = sessionSync.pullDelta();
+      await flush();
+      http
+        .expectOne(r => r.url === DELTA_URL)
+        .flush({
+          items: [
+            { id: 'row-1', sync_seq: 1, deleted_at: null },
+            { id: 'row-2', sync_seq: 2, deleted_at: null },
+          ],
+          next_since: 2,
+        });
+      await flush();
+
+      expect(applied).toEqual(['row-1']);
+      sessionAuthStub.setUser(null);
+      finishRow1();
+      await pull;
+
+      expect(applied).toEqual(['row-1']);
+      expect(dbStub.setLastSyncSeq).not.toHaveBeenCalled();
+    });
+
+    it('runs a fresh pull for a new sign-in that happens while an old pull is winding down', async () => {
+      const applied: string[] = [];
+      let finishOldHandler!: () => void;
+      sessionSync.register('todos', DELTA_PATH, async item => {
+        applied.push(item.id);
+        if (item.id === 'u1-row') {
+          await new Promise<void>(resolve => (finishOldHandler = resolve));
+        }
+      });
+
+      const oldPull = sessionSync.pullDelta();
+      await flush();
+      http
+        .expectOne(r => r.url === DELTA_URL)
+        .flush({
+          items: [
+            { id: 'u1-row', sync_seq: 5, deleted_at: null },
+            { id: 'u1-skipped', sync_seq: 6, deleted_at: null },
+          ],
+          next_since: 6,
+        });
+      await flush();
+
+      // User 1 signs out and user 2 signs in while u1-row's handler is still running.
+      sessionAuthStub.setUser(null);
+      sessionAuthStub.setUser(USER_2);
+
+      const newPull = sessionSync.pullDelta();
+      expect(newPull).not.toBe(oldPull);
+      await flush();
+
+      // The new pull waits for the old handler to settle before issuing its own GET.
+      http.expectNone(DELTA_URL);
+
+      finishOldHandler();
+      await oldPull;
+      await flush();
+
+      // Old pull never wrote user 1's cursor; new pull starts cleanly from 0 for user 2.
+      expect(dbStub.setLastSyncSeq).not.toHaveBeenCalledWith('todos', 6);
+      const u2Req = http.expectOne(r => r.url === DELTA_URL);
+      expect(u2Req.request.params.get('since')).toBe('0');
+      u2Req.flush({
+        items: [{ id: 'u2-row', sync_seq: 1, deleted_at: null }],
+        next_since: 1,
+      });
+      await newPull;
+
+      expect(applied).toEqual(['u1-row', 'u2-row']);
+      expect(dbStub.setLastSyncSeq).toHaveBeenCalledWith('todos', 1);
+    });
+
+    it('does not issue a delta GET when pre-pull token refresh fails fatally and signs out', async () => {
+      sessionAuthStub.accessToken = jwtWithExp(Date.now() / 1000 - 60);
+      sessionAuthStub.refresh.mockImplementation(() => {
+        sessionAuthStub.setUser(null);
+        return throwError(() => new HttpErrorResponse({ status: 401 }));
+      });
+      sessionSync.register('todos', DELTA_PATH, async () => undefined);
+
+      await sessionSync.pullDelta();
+      await flush();
+
+      http.expectNone(DELTA_URL);
+    });
+
+    it('does not interrupt an in-flight pull when currentUser$ re-emits the same user on token renewal', async () => {
+      const applied: string[] = [];
+      sessionSync.register('todos', DELTA_PATH, async item => {
+        applied.push(item.id);
+      });
+
+      const pull = sessionSync.pullDelta();
+      await flush();
+      const req = http.expectOne(r => r.url === DELTA_URL);
+
+      // Token refresh emits a fresh object for the same user ID.
+      currentUser$.next({ id: 'user-1', email: 'u1@example.com' });
+      expect(req.cancelled).toBe(false);
+
+      req.flush({
+        items: [{ id: 'kept', sync_seq: 3, deleted_at: null }],
+        next_since: 3,
+      });
+      await pull;
+
+      expect(applied).toEqual(['kept']);
+      expect(dbStub.setLastSyncSeq).toHaveBeenCalledWith('todos', 3);
+    });
+
+    it('ignores realtime pushes and pullDelta calls while signed out', async () => {
+      const applied: string[] = [];
+      sessionSync.register('todos', DELTA_PATH, async item => {
+        applied.push(item.id);
+      });
+
+      const started = sessionSync.start();
+      await flush();
+      http.expectOne(r => r.url === DELTA_URL).flush(emptyDelta());
+      await started;
+
+      sessionAuthStub.setUser(null);
+
+      await sessionSync.pullDelta();
+      http.expectNone(DELTA_URL);
+
+      realtimeEvents.next({
+        entity: 'todos',
+        id: 'late-push',
+        sync_seq: 99,
+        deleted: false,
+        data: { id: 'late-push' },
+        owned: true,
+      });
+      await flush();
+
+      expect(applied).toEqual([]);
+    });
+
+    it('unblocks a new sign-in pull immediately when the previous session hung on pre-pull refresh', async () => {
+      const applied: string[] = [];
+      const stalledRefresh = new Subject<{ access_token: string }>();
+      sessionAuthStub.accessToken = jwtWithExp(Date.now() / 1000 - 60);
+      sessionAuthStub.refresh.mockReturnValueOnce(stalledRefresh.asObservable());
+      sessionSync.register('todos', DELTA_PATH, async item => {
+        applied.push(item.id);
+      });
+
+      const oldPull = sessionSync.pullDelta();
+      await flush();
+      expect(sessionAuthStub.refresh).toHaveBeenCalledTimes(1);
+
+      // User 1 signs out while refresh is stalled, and user 2 signs in.
+      sessionAuthStub.setUser(null);
+      sessionAuthStub.setUser(USER_2);
+
+      const newPull = sessionSync.pullDelta();
+      await oldPull;
+      await flush();
+
+      // User 2's pull proceeds immediately without waiting on stalledRefresh.
+      const u2Req = http.expectOne(r => r.url === DELTA_URL);
+      u2Req.flush({
+        items: [{ id: 'u2-fresh', sync_seq: 1, deleted_at: null }],
+        next_since: 1,
+      });
+      await newPull;
+
+      expect(applied).toEqual(['u2-fresh']);
+      expect(dbStub.setLastSyncSeq).toHaveBeenCalledWith('todos', 1);
+    });
+
+    it('does not apply a held row once signed out', async () => {
+      const applied: string[] = [];
+      let capturedApplier!: OutboxRowApplier;
+      outboxStub.setRowApplier.mockImplementation((fn: OutboxRowApplier) => {
+        capturedApplier = fn;
+      });
+      // Re-create service so setRowApplier captures the callback.
+      const freshSync = TestBed.runInInjectionContext(
+        () =>
+          new ErnoSyncService(
+            { baseUrl: 'http://api', wsUrl: 'ws://api/ws' },
+            TestBed.inject(HttpClient),
+            dbStub as unknown as ErnoDatabaseService,
+            TestBed.inject(ErnoRealtimeService),
+            TestBed.inject(ErnoAppStateService),
+            TestBed.inject(ErnoNetworkService),
+            sessionAuthStub as unknown as ErnoAuthService,
+            outboxStub as unknown as ErnoOutboxService,
+            budgetStub as unknown as ErnoRequestBudgetService,
+          ),
+      );
+      freshSync.register('todos', DELTA_PATH, async item => {
+        applied.push(item.id);
+      });
+
+      sessionAuthStub.setUser(null);
+      await expect(
+        capturedApplier({ id: 'held-after-signout', entity: 'todos', sync_seq: 9, data: {} }),
+      ).resolves.toBe(false);
+      expect(applied).toEqual([]);
+      freshSync.ngOnDestroy();
+    });
   });
 });

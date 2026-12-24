@@ -28,6 +28,7 @@ secret = "example_jwt_secret_change_in_production_1234567890"
 access_token_minutes = 15
 one_time_token_expiry_hours = 24
 refresh_token_days = 30
+refresh_grace_seconds = 60
 
 # App-wide defaults for job retries/timeouts. Worker pools and individual jobs
 # may override any of these; anything left unset inherits these values.

@@ -2,7 +2,7 @@ import 'fake-indexeddb/auto';
 import { IDBKeyRange, indexedDB } from 'fake-indexeddb';
 import Dexie from 'dexie';
 import { TestBed } from '@angular/core/testing';
-import { HttpErrorResponse, provideHttpClient } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse, provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { ERNO_CONFIG } from '../erno.config';
 import { ErnoDatabaseService } from '../sync/erno-database.service';
@@ -25,6 +25,45 @@ function jwtWithExp(exp: number): string {
     .replace(/\+/g, '-')
     .replace(/\//g, '_');
   return `eyJhbGciOiJub25lIn0.${payload}.sig`;
+}
+
+/** Replaces `navigator.locks` for one test. Returns a function restoring it. */
+function replaceLocks(value: unknown): () => void {
+  const own = Object.getOwnPropertyDescriptor(navigator, 'locks');
+  Object.defineProperty(navigator, 'locks', { value, configurable: true, writable: true });
+  return () => {
+    if (own) Object.defineProperty(navigator, 'locks', own);
+    else delete (navigator as unknown as Record<string, unknown>)['locks'];
+  };
+}
+
+/** Replaces global `BroadcastChannel` for one test. Returns a function restoring it. */
+function replaceBroadcastChannel(value: unknown): () => void {
+  const own = Object.getOwnPropertyDescriptor(globalThis, 'BroadcastChannel');
+  Object.defineProperty(globalThis, 'BroadcastChannel', {
+    value,
+    configurable: true,
+    writable: true,
+  });
+  return () => {
+    if (own) Object.defineProperty(globalThis, 'BroadcastChannel', own);
+    else delete (globalThis as unknown as Record<string, unknown>)['BroadcastChannel'];
+  };
+}
+
+/** Minimal Web Locks stand-in: exclusive, FIFO, per lock name. */
+function createLocksFake() {
+  const tails = new Map<string, Promise<unknown>>();
+  return {
+    request(name: string, callback: () => Promise<unknown>): Promise<unknown> {
+      const result = (tails.get(name) ?? Promise.resolve()).then(() => callback());
+      tails.set(
+        name,
+        result.catch(() => undefined),
+      );
+      return result;
+    },
+  };
 }
 
 const REFRESH_URL = 'http://api/api/auth/refresh';
@@ -541,6 +580,535 @@ describe('ErnoAuthService', () => {
 
       expect(service.currentUser()).toBeNull();
       expect(await realDb.getOwnerUserId()).toBeNull();
+    });
+
+    describe('cross-tab renewal and sign-out', () => {
+      const extraTabs: ErnoAuthService[] = [];
+
+      function createSecondTab(): ErnoAuthService {
+        const tab = TestBed.runInInjectionContext(
+          () =>
+            new ErnoAuthService(
+              { baseUrl: 'http://api', wsUrl: 'ws://api/ws' },
+              TestBed.inject(HttpClient),
+              realDb,
+            ),
+        );
+        extraTabs.push(tab);
+        return tab;
+      }
+
+      afterEach(() => {
+        while (extraTabs.length > 0) {
+          extraTabs.pop()?.ngOnDestroy();
+        }
+      });
+
+      it('coordinates concurrent renewals across tabs via Web Locks and reuses the stored result without a second request', async () => {
+        const restoreLocks = replaceLocks(createLocksFake());
+        try {
+          localStorage.setItem('erno_refresh_token', 'r1');
+          localStorage.setItem('erno_user', JSON.stringify({ id: 'user-1', email: 'u1@example.com' }));
+          sessionStorage.setItem('erno_access_token', 'access_old');
+          await buildWithRealDb();
+          await realDb.setLastSyncSeq('solves', 12);
+
+          const tab1 = service;
+          const tab2 = createSecondTab();
+          const wipeHook = vi.fn().mockResolvedValue(undefined);
+          tab1.registerLocalDataWipe(wipeHook);
+          tab2.registerLocalDataWipe(wipeHook);
+
+          const results1: LoginResponse[] = [];
+          const results2: LoginResponse[] = [];
+          const done1 = new Promise<void>(resolve =>
+            tab1.refresh().subscribe(res => {
+              results1.push(res);
+              // Simulate tab 2 having its own per-tab sessionStorage still holding
+              // `access_old`, proving adoption uses BroadcastChannel rather than
+              // Vitest's shared global sessionStorage.
+              sessionStorage.setItem('erno_access_token', 'access_old');
+              resolve();
+            }),
+          );
+          const done2 = new Promise<void>(resolve =>
+            tab2.refresh().subscribe(res => {
+              results2.push(res);
+              resolve();
+            }),
+          );
+
+          await new Promise<void>(resolve => setTimeout(resolve, 0));
+          const req = http.expectOne(REFRESH_URL);
+          expect(req.request.body).toEqual({ refresh_token: 'r1' });
+          req.flush(pair('two'));
+
+          await Promise.all([done1, done2]);
+
+          http.expectNone(REFRESH_URL);
+          expect(results1).toEqual([pair('two')]);
+          expect(results2).toEqual([pair('two')]);
+          expect(tab2.accessToken).toBe('access_two');
+          expect(tab1.currentUser()).toEqual({ id: 'user-1', email: 'user@example.com' });
+          expect(tab2.currentUser()).toEqual({ id: 'user-1', email: 'user@example.com' });
+          expect(tab2.authState()).toBe('authenticated');
+          expect(localStorage.getItem('erno_refresh_token')).toBe('refresh_two');
+          expect(wipeHook).not.toHaveBeenCalled();
+          expect(await realDb.getLastSyncSeq('solves')).toBe(12);
+        } finally {
+          restoreLocks();
+        }
+      });
+
+      it('uses the new stored refresh token instead of the old one when BroadcastChannel is unavailable and sessionStorage is separate', async () => {
+        const restoreLocks = replaceLocks(createLocksFake());
+        const restoreBc = replaceBroadcastChannel(undefined);
+        try {
+          localStorage.setItem('erno_refresh_token', 'r1');
+          localStorage.setItem('erno_user', JSON.stringify({ id: 'user-1', email: 'u1@example.com' }));
+          sessionStorage.setItem('erno_access_token', 'access_old');
+          await buildWithRealDb();
+          await realDb.setLastSyncSeq('solves', 12);
+
+          const tab1 = service;
+          const tab2 = createSecondTab();
+          const wipeHook = vi.fn().mockResolvedValue(undefined);
+          tab1.registerLocalDataWipe(wipeHook);
+          tab2.registerLocalDataWipe(wipeHook);
+
+          const results1: LoginResponse[] = [];
+          const results2: LoginResponse[] = [];
+          const done1 = new Promise<void>(resolve =>
+            tab1.refresh().subscribe(res => {
+              results1.push(res);
+              // Stand in for tab 2 having its own per-tab sessionStorage still holding `access_old`.
+              sessionStorage.setItem('erno_access_token', 'access_old');
+              resolve();
+            }),
+          );
+          const done2 = new Promise<void>(resolve =>
+            tab2.refresh().subscribe(res => {
+              results2.push(res);
+              resolve();
+            }),
+          );
+
+          await new Promise<void>(resolve => setTimeout(resolve, 0));
+          const first = http.expectOne(REFRESH_URL);
+          expect(first.request.body).toEqual({ refresh_token: 'r1' });
+          first.flush(pair('two'));
+
+          await done1;
+          await new Promise<void>(resolve => setTimeout(resolve, 10));
+
+          const second = http.expectOne(REFRESH_URL);
+          expect(second.request.body).toEqual({ refresh_token: 'refresh_two' });
+          second.flush(pair('three'));
+
+          await done2;
+
+          expect(results1).toEqual([pair('two')]);
+          expect(results2).toEqual([pair('three')]);
+          expect(localStorage.getItem('erno_refresh_token')).toBe('refresh_three');
+          expect(wipeHook).not.toHaveBeenCalled();
+          expect(await realDb.getLastSyncSeq('solves')).toBe(12);
+        } finally {
+          restoreBc();
+          restoreLocks();
+        }
+      });
+
+      it('does not wipe or clear storage when two tabs race without Web Locks and the slower tab gets 401', async () => {
+        localStorage.setItem('erno_refresh_token', 'r1');
+        localStorage.setItem('erno_user', JSON.stringify({ id: 'user-1', email: 'u1@example.com' }));
+        sessionStorage.setItem('erno_access_token', 'access_old');
+        await buildWithRealDb();
+        await realDb.setLastSyncSeq('solves', 12);
+
+        const tab1 = service;
+        const tab2 = createSecondTab();
+        const wipeHook = vi.fn().mockResolvedValue(undefined);
+        tab1.registerLocalDataWipe(wipeHook);
+        tab2.registerLocalDataWipe(wipeHook);
+
+        const results2: LoginResponse[] = [];
+        const errors2: unknown[] = [];
+        const done1 = new Promise<void>(resolve => tab1.refresh().subscribe(() => resolve()));
+        const done2 = new Promise<void>(resolve =>
+          tab2.refresh().subscribe({
+            next: res => {
+              results2.push(res);
+              resolve();
+            },
+            error: err => {
+              errors2.push(err);
+              resolve();
+            },
+          }),
+        );
+
+        const reqs = http.match(REFRESH_URL);
+        expect(reqs.length).toBe(2);
+        reqs[0].flush(pair('two'));
+        await done1;
+        // Slower tab's stale request comes back 401 after tab 1 already stored `refresh_two`.
+        reqs[1].flush('replaced', { status: 401, statusText: 'Unauthorized' });
+        await done2;
+
+        expect(errors2).toEqual([]);
+        expect(results2).toEqual([pair('two')]);
+        expect(wipeHook).not.toHaveBeenCalled();
+        expect(localStorage.getItem('erno_refresh_token')).toBe('refresh_two');
+        expect(tab1.currentUser()).toEqual({ id: 'user-1', email: 'user@example.com' });
+        expect(tab2.currentUser()).toEqual({ id: 'user-1', email: 'user@example.com' });
+        expect(await realDb.getLastSyncSeq('solves')).toBe(12);
+      });
+
+      it('retries once with the newer stored token when two tabs race without Web Locks or BroadcastChannel', async () => {
+        const restoreBc = replaceBroadcastChannel(undefined);
+        try {
+          localStorage.setItem('erno_refresh_token', 'r1');
+          localStorage.setItem('erno_user', JSON.stringify({ id: 'user-1', email: 'u1@example.com' }));
+          sessionStorage.setItem('erno_access_token', 'access_old');
+          await buildWithRealDb();
+          await realDb.setLastSyncSeq('solves', 12);
+
+          const tab1 = service;
+          const tab2 = createSecondTab();
+          const wipeHook = vi.fn().mockResolvedValue(undefined);
+          tab1.registerLocalDataWipe(wipeHook);
+          tab2.registerLocalDataWipe(wipeHook);
+
+          const results2: LoginResponse[] = [];
+          const done1 = new Promise<void>(resolve => tab1.refresh().subscribe(() => resolve()));
+          const done2 = new Promise<void>(resolve =>
+            tab2.refresh().subscribe(res => {
+              results2.push(res);
+              resolve();
+            }),
+          );
+
+          const reqs = http.match(REFRESH_URL);
+          expect(reqs.length).toBe(2);
+          reqs[0].flush(pair('two'));
+          await done1;
+          // Stand in for tab 2's separate sessionStorage still holding `access_old`.
+          sessionStorage.setItem('erno_access_token', 'access_old');
+
+          reqs[1].flush('replaced', { status: 401, statusText: 'Unauthorized' });
+          const retryReq = http.expectOne(REFRESH_URL);
+          expect(retryReq.request.body).toEqual({ refresh_token: 'refresh_two' });
+          retryReq.flush(pair('three'));
+          await done2;
+
+          expect(results2).toEqual([pair('three')]);
+          expect(wipeHook).not.toHaveBeenCalled();
+          expect(localStorage.getItem('erno_refresh_token')).toBe('refresh_three');
+          expect(await realDb.getLastSyncSeq('solves')).toBe(12);
+        } finally {
+          restoreBc();
+        }
+      });
+
+      it('does not resurrect a session when an in-flight renewal answers 200 after another tab signed out', async () => {
+        localStorage.setItem('erno_refresh_token', 'r1');
+        localStorage.setItem('erno_user', JSON.stringify({ id: 'user-1', email: 'u1@example.com' }));
+        sessionStorage.setItem('erno_access_token', 'access_old');
+        await buildWithRealDb();
+
+        const tab1 = service;
+        const tab2 = createSecondTab();
+
+        let refreshError: unknown = null;
+        const refreshDone = new Promise<void>(resolve =>
+          tab2.refresh().subscribe({
+            error: err => {
+              refreshError = err;
+              resolve();
+            },
+          }),
+        );
+        const refreshReq = http.expectOne(REFRESH_URL);
+
+        const logoutDone = new Promise<void>(resolve =>
+          tab1.logout().subscribe({ complete: () => resolve() }),
+        );
+        http.expectOne('http://api/api/auth/logout').flush(null);
+        await logoutDone;
+
+        // Now the late 200 reply arrives for tab 2's pre-logout renewal.
+        refreshReq.flush(pair('resurrected'));
+        await refreshDone;
+
+        expect(refreshError).toBeTruthy();
+        expect(localStorage.getItem('erno_refresh_token')).toBeNull();
+        expect(tab2.currentUser()).toBeNull();
+        expect(tab2.authState()).toBe('anonymous');
+      });
+
+      it('propagates logout, deleteAccount, and fatal 401 sign-out to another tab without a second logout request or re-wiping', async () => {
+        for (const mode of ['logout', 'deleteAccount', 'fatal401'] as const) {
+          while (extraTabs.length > 0) {
+            extraTabs.pop()?.ngOnDestroy();
+          }
+          realDb?.close();
+          localStorage.clear();
+          sessionStorage.clear();
+          localStorage.setItem('erno_refresh_token', 'r1');
+          localStorage.setItem('erno_user', JSON.stringify({ id: 'user-1', email: 'u1@example.com' }));
+          sessionStorage.setItem('erno_access_token', 'live_access');
+          await buildWithRealDb();
+
+          const tab1 = service;
+          const tab2 = createSecondTab();
+          const tab1Wipe = vi.fn().mockResolvedValue(undefined);
+          const tab2Wipe = vi.fn().mockResolvedValue(undefined);
+          tab1.registerLocalDataWipe(tab1Wipe);
+          tab2.registerLocalDataWipe(tab2Wipe);
+
+          expect(tab2.currentUser()).toEqual({ id: 'user-1', email: 'u1@example.com' });
+          expect(tab2.authState()).toBe('authenticated');
+
+          if (mode === 'logout') {
+            const done = new Promise<void>(resolve =>
+              tab1.logout().subscribe({ complete: () => resolve() }),
+            );
+            http.expectOne('http://api/api/auth/logout').flush(null);
+            await done;
+          } else if (mode === 'deleteAccount') {
+            const done = new Promise<void>(resolve =>
+              tab1.deleteAccount('secret').subscribe({ complete: () => resolve() }),
+            );
+            http.expectOne('http://api/api/account').flush(null);
+            await done;
+          } else {
+            const done = new Promise<void>(resolve =>
+              tab1.refresh().subscribe({ error: () => resolve() }),
+            );
+            http.expectOne(REFRESH_URL).flush('revoked', { status: 401, statusText: 'Unauthorized' });
+            await done;
+          }
+
+          await new Promise<void>(resolve => setTimeout(resolve, 10));
+
+          expect(tab2.currentUser()).toBeNull();
+          expect(tab2.authState()).toBe('anonymous');
+          expect(tab2.accessToken).toBeNull();
+          expect(tab1Wipe).toHaveBeenCalledTimes(1);
+          expect(tab2Wipe).not.toHaveBeenCalled();
+          http.expectNone('http://api/api/auth/logout');
+        }
+      });
+
+      it('handles cross-tab sign-out via StorageEvent without wiping guest or next-account data saved since', async () => {
+        const restoreBc = replaceBroadcastChannel(undefined);
+        try {
+          localStorage.setItem('erno_refresh_token', 'r1');
+          localStorage.setItem('erno_user', JSON.stringify({ id: 'user-1', email: 'u1@example.com' }));
+          sessionStorage.setItem('erno_access_token', 'live_access');
+          await buildWithRealDb();
+
+          const tab1 = service;
+          const tab2 = createSecondTab();
+          const tab2Wipe = vi.fn().mockResolvedValue(undefined);
+          tab2.registerLocalDataWipe(tab2Wipe);
+
+          // Tab 1 signs out and wipes.
+          const done = new Promise<void>(resolve =>
+            tab1.logout().subscribe({ complete: () => resolve() }),
+          );
+          http.expectOne('http://api/api/auth/logout').flush(null);
+          await done;
+
+          // Before tab 2 processes the storage event, a guest or next account saves new local state.
+          await realDb.setLastSyncSeq('solves', 77);
+          localStorage.setItem('erno_refresh_token', 'r_next_account');
+          localStorage.setItem(
+            'erno_user',
+            JSON.stringify({ id: 'user-2', email: 'u2@example.com' }),
+          );
+
+          // Now tab 2 receives the delayed storage event from tab 1's sign-out.
+          window.dispatchEvent(
+            new StorageEvent('storage', {
+              key: 'erno_refresh_token',
+              oldValue: 'r1',
+              newValue: null,
+              storageArea: localStorage,
+            }),
+          );
+
+          expect(tab2.currentUser()).toBeNull();
+          expect(tab2.authState()).toBe('anonymous');
+          expect(tab2Wipe).not.toHaveBeenCalled();
+          http.expectNone('http://api/api/auth/logout');
+          // Both the new IndexedDB state and the next account's tokens in localStorage stay intact.
+          expect(await realDb.getLastSyncSeq('solves')).toBe(77);
+          expect(localStorage.getItem('erno_refresh_token')).toBe('r_next_account');
+        } finally {
+          restoreBc();
+        }
+      });
+
+      it('signs out another tab when StorageEvent reports a switch to a different account', async () => {
+        const restoreBc = replaceBroadcastChannel(undefined);
+        try {
+          localStorage.setItem('erno_refresh_token', 'r1');
+          localStorage.setItem('erno_user', JSON.stringify({ id: 'user-1', email: 'u1@example.com' }));
+          sessionStorage.setItem('erno_access_token', 'live_access');
+          await buildWithRealDb();
+
+          const tab2 = createSecondTab();
+          const tab2Wipe = vi.fn().mockResolvedValue(undefined);
+          tab2.registerLocalDataWipe(tab2Wipe);
+
+          localStorage.setItem('erno_refresh_token', 'r2');
+          localStorage.setItem(
+            'erno_user',
+            JSON.stringify({ id: 'user-2', email: 'u2@example.com' }),
+          );
+          window.dispatchEvent(
+            new StorageEvent('storage', {
+              key: 'erno_user',
+              oldValue: JSON.stringify({ id: 'user-1', email: 'u1@example.com' }),
+              newValue: JSON.stringify({ id: 'user-2', email: 'u2@example.com' }),
+              storageArea: localStorage,
+            }),
+          );
+
+          expect(tab2.currentUser()).toBeNull();
+          expect(tab2.authState()).toBe('anonymous');
+          expect(tab2Wipe).not.toHaveBeenCalled();
+          expect(localStorage.getItem('erno_refresh_token')).toBe('r2');
+        } finally {
+          restoreBc();
+        }
+      });
+
+      it('does not let a stale in-flight refresh destroy or overwrite a newly logged-in session in the same tab', async () => {
+        localStorage.setItem('erno_refresh_token', 'r1');
+        localStorage.setItem('erno_user', JSON.stringify({ id: 'user-1', email: 'u1@example.com' }));
+        sessionStorage.setItem('erno_access_token', 'access_u1');
+        await buildWithRealDb();
+
+        const tab1 = service;
+        const tab2 = createSecondTab();
+
+        // Tab 2 starts refreshing user-1.
+        let staleErr: unknown = null;
+        const staleDone = new Promise<void>(resolve =>
+          tab2.refresh().subscribe({
+            error: err => {
+              staleErr = err;
+              resolve();
+            },
+          }),
+        );
+        const staleReq = http.expectOne(REFRESH_URL);
+
+        // Tab 1 logs out user-1, signing out tab 2 as well.
+        const logoutDone = new Promise<void>(resolve =>
+          tab1.logout().subscribe({ complete: () => resolve() }),
+        );
+        http.expectOne('http://api/api/auth/logout').flush(null);
+        await logoutDone;
+        await new Promise<void>(resolve => setTimeout(resolve, 5));
+        expect(tab2.currentUser()).toBeNull();
+
+        // User-2 signs in on tab 2 while user-1's old refresh is still in flight.
+        const loginDone = new Promise<void>(resolve =>
+          tab2.login('u2@example.com', 'pass').subscribe(() => resolve()),
+        );
+        http.expectOne('http://api/api/auth/login').flush({
+          access_token: 'access_u2',
+          refresh_token: 'refresh_u2',
+          user: { id: 'user-2', email: 'u2@example.com' },
+        });
+        await loginDone;
+        expect(tab2.currentUser()).toEqual({ id: 'user-2', email: 'u2@example.com' });
+
+        // User-1's stale refresh now fails with 401: must NOT clear user-2's session!
+        staleReq.flush('revoked', { status: 401, statusText: 'Unauthorized' });
+        await staleDone;
+
+        expect(staleErr).toBeTruthy();
+        expect(tab2.currentUser()).toEqual({ id: 'user-2', email: 'u2@example.com' });
+        expect(tab2.authState()).toBe('authenticated');
+        expect(tab2.accessToken).toBe('access_u2');
+        expect(localStorage.getItem('erno_refresh_token')).toBe('refresh_u2');
+
+        // A new refresh in tab 2 starts a fresh request for user-2 instead of reusing the dying one.
+        const freshDone = new Promise<void>(resolve =>
+          tab2.refresh().subscribe(() => resolve()),
+        );
+        const freshReq = http.expectOne(REFRESH_URL);
+        expect(freshReq.request.body).toEqual({ refresh_token: 'refresh_u2' });
+        freshReq.flush({
+          access_token: 'access_u2_fresh',
+          refresh_token: 'refresh_u2_fresh',
+          user: { id: 'user-2', email: 'u2@example.com' },
+        });
+        await freshDone;
+        expect(tab2.accessToken).toBe('access_u2_fresh');
+      });
+
+      it('does not resurrect a session or wipe a new account if sign-out happens during applySession awaits', async () => {
+        localStorage.setItem('erno_refresh_token', 'r1');
+        localStorage.setItem('erno_user', JSON.stringify({ id: 'user-1', email: 'u1@example.com' }));
+        sessionStorage.setItem('erno_access_token', 'access_u1');
+        await buildWithRealDb();
+        await realDb.setLastSyncSeq('solves', 42);
+
+        const tab1 = service;
+        const tab2 = createSecondTab();
+        const wipeHook = vi.fn().mockResolvedValue(undefined);
+        tab2.registerLocalDataWipe(wipeHook);
+
+        // Pause `getOwnerUserId` so we can simulate a sign-out landing between
+        // the 200 response and `storeSession`.
+        let resumeOwnerCheck!: (owner: string | null) => void;
+        const origGetOwner = realDb.getOwnerUserId.bind(realDb);
+        vi.spyOn(realDb, 'getOwnerUserId').mockImplementationOnce(
+          () => new Promise<string | null>(resolve => (resumeOwnerCheck = resolve)),
+        );
+
+        let refreshError: unknown = null;
+        const refreshDone = new Promise<void>(resolve =>
+          tab2.refresh().subscribe({
+            error: err => {
+              refreshError = err;
+              resolve();
+            },
+          }),
+        );
+        http.expectOne(REFRESH_URL).flush(pair('late'));
+
+        // While tab 2 is awaiting IndexedDB inside applySession, tab 1 signs out
+        // and user-2 signs in on localStorage.
+        const logoutDone = new Promise<void>(resolve =>
+          tab1.logout().subscribe({ complete: () => resolve() }),
+        );
+        http.expectOne('http://api/api/auth/logout').flush(null);
+        await logoutDone;
+        await realDb.setOwnerUserId('user-2');
+        await realDb.setLastSyncSeq('solves', 99);
+        localStorage.setItem('erno_refresh_token', 'refresh_u2');
+        localStorage.setItem(
+          'erno_user',
+          JSON.stringify({ id: 'user-2', email: 'u2@example.com' }),
+        );
+
+        resumeOwnerCheck('user-2');
+        await refreshDone;
+
+        expect(refreshError).toBeTruthy();
+        expect(wipeHook).not.toHaveBeenCalled();
+        expect(localStorage.getItem('erno_refresh_token')).toBe('refresh_u2');
+        expect(await realDb.getOwnerUserId()).toBe('user-2');
+        expect(await realDb.getLastSyncSeq('solves')).toBe(99);
+        expect(tab2.currentUser()).toBeNull();
+        void origGetOwner;
+      });
     });
   });
 });

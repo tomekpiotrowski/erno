@@ -111,14 +111,21 @@ Access tokens are intentionally session-scoped so closing the browser tab drops 
 `provideErno()` / `ErnoModule.forRoot()` registers `ernoHttpInterceptor` (class adapter: `ErnoHttpInterceptor`). For any request whose URL starts with `baseUrl`:
 
 1. Adds `Authorization: Bearer <access_token>` when an access token is present.
-2. On `401` (except the refresh endpoint itself), calls `refresh()` once (coalescing concurrent failures), then retries the request.
-3. If there is no refresh token, the interceptor re-throws the original `401` without wiping local data. If a refresh token is present and refresh itself returns `401`, `refresh()` clears the session and awaits wiping Erno's database and every registered local-data wipe hook before re-throwing. Other refresh failures (network error, `404` from the boot liveness server, `5xx`, `429`) leave the stored session and local data in place so a brief API outage does not sign the user out or lose unsent changes.
+2. On `401` (except the refresh endpoint itself), calls `refresh()` once (coalescing concurrent failures within a tab and coordinating across tabs), then retries the request.
+3. If there is no refresh token, the interceptor re-throws the original `401` without wiping local data. If a refresh token is present and refresh itself returns `401` for the current token, `refresh()` clears the session, notifies other open tabs, and awaits wiping Erno's database and every registered local-data wipe hook before re-throwing. Other refresh failures (network error, `404` from the boot liveness server, `5xx`, `429`) leave the stored session and local data in place so a brief API outage does not sign the user out or lose unsent changes.
 
 `restoreSession()` on bootstrap follows the same rule: a `401` from refresh clears local tokens; a down API does not. It also refreshes when the stored access JWT is past `exp`, so a tab that sat for 15 minutes does not come back with a dead token.
 
 `isFatalRefreshError(err)` is the shared predicate behind that rule. A guard built on `authState$` inherits it: an outage leaves the state `authenticated`, so nobody is redirected to login over a restarting API.
 
 You normally do not call the interceptor directly.
+
+## Multiple tabs
+
+Refresh tokens live in shared `localStorage`, while each tab keeps its own access token in `sessionStorage`. `ErnoAuthService` coordinates open tabs automatically:
+
+- **Concurrent renewals:** `refresh()` uses `navigator.locks` when available so tabs renew one at a time, and broadcasts the fresh pair over `BroadcastChannel`. A waiting tab that sees another tab already rotated the stored refresh token adopts the broadcast session (or renews with the new stored token if no broadcast arrived) instead of re-sending its own old token. Even without Web Locks, a `401` on a token another tab already replaced never clears storage or wipes local data.
+- **Sign-out propagation:** Signing out in one tab (`logout()`, `deleteAccount()`, or a fatal `401` renewal) notifies every other open tab over `BroadcastChannel` and the `storage` event. Other tabs clear their own `sessionStorage` access token and move to `currentUser = null` / `authState = 'anonymous'` without a page reload, without sending a second `/api/auth/logout`, and without running wipe hooks again — so anything a guest or the next account saves after the wipe is preserved.
 
 ## Local data wipe on sign-out
 

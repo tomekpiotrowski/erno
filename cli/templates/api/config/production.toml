@@ -18,6 +18,7 @@ secret = "CHANGE_ME_run_erno_generate-jwt-secret"
 access_token_minutes = 15
 one_time_token_expiry_hours = 24
 refresh_token_days = 30
+refresh_grace_seconds = 60
 
 [jobs.cleanup]
 interval_seconds = 3600

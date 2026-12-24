@@ -435,7 +435,7 @@ export class ErnoOutboxService implements OnDestroy {
         if (!entry || entry.userId !== userId) return false;
         await this.handlers.get(entry.kind)?.onDiscarded?.(entry);
         await this.entries.delete(id);
-        await this.releaseRows(entry.rowIds);
+        await this.releaseRows(entry.rowIds, userId);
         return true;
       });
     } finally {
@@ -457,10 +457,22 @@ export class ErnoOutboxService implements OnDestroy {
    * `sync_seq` is kept, and applied once no entry names the row. A deletion is
    * applied at once.
    */
-  async receive(row: OutboxIncomingRow, apply: () => Promise<void>): Promise<void> {
+  async receive(
+    row: OutboxIncomingRow,
+    apply: () => Promise<void>,
+    expectedUserId?: string,
+  ): Promise<void> {
+    const hasCurrentUser = typeof this.auth.currentUser === 'function';
+    const userId = expectedUserId ?? (hasCurrentUser ? this.auth.currentUser()?.id ?? null : null);
+    const isStillActive = () =>
+      !hasCurrentUser || (userId !== null && this.auth.currentUser()?.id === userId);
+
     await this.withRows(async () => {
+      if (!isStillActive()) return;
       if (!row.deleted && (await this.entries.where('rowIds').equals(row.id).count()) > 0) {
+        if (!isStillActive()) return;
         const held = await this.held.get(row.id);
+        if (!isStillActive()) return;
         if (!held || held.sync_seq <= row.sync_seq) {
           await this.held.put({
             id: row.id,
@@ -470,11 +482,13 @@ export class ErnoOutboxService implements OnDestroy {
           });
           // Without a transaction (Erno's own database), the last entry naming
           // the row may have finished meanwhile, after looking for a held row.
-          if (!this.shared) await this.releaseRows([row.id]);
+          if (!this.shared && isStillActive()) await this.releaseRows([row.id], userId);
         }
         return;
       }
+      if (!isStillActive()) return;
       await apply();
+      if (!isStillActive()) return;
       await this.held.delete(row.id);
     });
   }
@@ -493,9 +507,12 @@ export class ErnoOutboxService implements OnDestroy {
    * between finishing an entry and applying them.
    */
   async releaseHeld(): Promise<void> {
+    const userId =
+      typeof this.auth.currentUser === 'function' ? this.auth.currentUser()?.id ?? null : null;
+    if (typeof this.auth.currentUser === 'function' && !userId) return;
     await this.withRows(async () => {
       const ids = (await this.held.toCollection().primaryKeys()) as string[];
-      await this.releaseRows(ids);
+      await this.releaseRows(ids, userId);
     });
   }
 
@@ -826,7 +843,7 @@ export class ErnoOutboxService implements OnDestroy {
         }
         await handler?.onSent?.(current, answer);
         await this.entries.delete(current.id);
-        await this.releaseRows(current.rowIds);
+        await this.releaseRows(current.rowIds, entry.userId);
         return true;
       });
     } catch (err) {
@@ -873,12 +890,27 @@ export class ErnoOutboxService implements OnDestroy {
    * Runs inside the caller's `withRows`. A row whose entity has no sync
    * handler stays held.
    */
-  private async releaseRows(rowIds: string[]): Promise<void> {
+  private async releaseRows(rowIds: string[], expectedUserId?: string | null): Promise<void> {
     if (!this.applyRow) return;
+    const hasCurrentUser = typeof this.auth.currentUser === 'function';
     for (const id of rowIds) {
+      if (
+        hasCurrentUser &&
+        expectedUserId !== undefined &&
+        (expectedUserId === null || this.auth.currentUser()?.id !== expectedUserId)
+      ) {
+        return;
+      }
       const held = await this.held.get(id);
       if (!held) continue;
       if ((await this.entries.where('rowIds').equals(id).count()) > 0) continue;
+      if (
+        hasCurrentUser &&
+        expectedUserId !== undefined &&
+        (expectedUserId === null || this.auth.currentUser()?.id !== expectedUserId)
+      ) {
+        return;
+      }
       let applied: boolean;
       try {
         applied = await this.applyRow(held);

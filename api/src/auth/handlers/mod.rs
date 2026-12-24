@@ -8,7 +8,11 @@ pub mod resend_verification;
 pub mod verify_email;
 
 use chrono::{TimeDelta, Utc};
-use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
+use jsonwebtoken::errors::Error as JwtError;
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DbErr, Set};
+use serde::Serialize;
+use thiserror::Error;
+use uuid::Uuid;
 
 use crate::{
     app::App,
@@ -17,25 +21,25 @@ use crate::{
     token::{generate_secure_token, hash_token},
 };
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Serialize)]
 pub struct UserInfo {
-    pub id: uuid::Uuid,
+    pub id: Uuid,
     pub email: String,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Serialize)]
 pub struct TokenPair {
     pub access_token: String,
     pub refresh_token: String,
     pub user: UserInfo,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Error)]
 pub enum IssueTokenError {
     #[error("failed to sign access token")]
-    Jwt(#[from] jsonwebtoken::errors::Error),
+    Jwt(#[from] JwtError),
     #[error("failed to persist refresh token")]
-    Database(#[from] sea_orm::DbErr),
+    Database(#[from] DbErr),
 }
 
 /// Generate an access JWT and a fresh refresh token, persisting the refresh token to the DB.
@@ -59,6 +63,22 @@ pub(crate) async fn issue_token_pair_with_conn<ExtraConfig, C: ConnectionTrait>(
 where
     ExtraConfig: Clone + Send + Sync + 'static,
 {
+    issue_token_pair_in_family(app, db, user, Uuid::new_v4()).await
+}
+
+/// Issue an access token and refresh token belonging to an existing token family.
+///
+/// Keeping rotated tokens in one family lets logout revoke both the active token
+/// and any recently replaced predecessor still inside its grace window.
+pub(crate) async fn issue_token_pair_in_family<ExtraConfig, C: ConnectionTrait>(
+    app: &App<ExtraConfig>,
+    db: &C,
+    user: &user::Model,
+    family_id: Uuid,
+) -> Result<TokenPair, IssueTokenError>
+where
+    ExtraConfig: Clone + Send + Sync + 'static,
+{
     let access_token = generate_token(&app.config, user.id, user.token_version)?;
 
     let raw_refresh = generate_secure_token(64);
@@ -69,6 +89,7 @@ where
         token_type: Set(UserTokenType::RefreshToken),
         token_hash: Set(hash_token(&raw_refresh)),
         expires_at: Set(expires_at),
+        family_id: Set(Some(family_id)),
         ..Default::default()
     }
     .insert(db)

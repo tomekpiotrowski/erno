@@ -1,7 +1,7 @@
-import { Inject, Injectable } from '@angular/core';
+import { Inject, Injectable, OnDestroy } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
-import { BehaviorSubject, Observable, from, of, throwError } from 'rxjs';
+import { BehaviorSubject, Observable, Subscription, from, of, throwError, timer } from 'rxjs';
 import { catchError, finalize, map, shareReplay, switchMap } from 'rxjs/operators';
 import { ERNO_CONFIG, ErnoConfig } from '../erno.config';
 import { ErnoDatabaseService } from '../sync/erno-database.service';
@@ -36,6 +36,12 @@ const ACCESS_KEY = 'erno_access_token';
 const REFRESH_KEY = 'erno_refresh_token';
 /** Persists `{ id, email }` so a page reload does not look signed-out. */
 const USER_KEY = 'erno_user';
+const AUTH_CHANNEL_NAME = 'erno-auth';
+const REFRESH_LOCK_NAME = 'erno-auth-refresh';
+
+type AuthChannelMessage =
+  | { type: 'refreshed'; session: LoginResponse }
+  | { type: 'signed-out' };
 
 /** Read the access token without constructing `ErnoAuthService`. */
 export function ernoAccessToken(): string | null {
@@ -77,16 +83,34 @@ export function isFatalRefreshError(err: unknown): boolean {
   return err instanceof HttpErrorResponse && err.status === 401;
 }
 
+function readStoredUser(): AuthUser | null {
+  const raw = localStorage.getItem(USER_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as AuthUser;
+    return parsed?.id && parsed?.email ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 @Injectable()
-export class ErnoAuthService {
+export class ErnoAuthService implements OnDestroy {
   private readonly localDataWipeHooks = new Set<() => Promise<void>>();
   private inFlightWipe: Promise<void> | null = null;
+  private channel: BroadcastChannel | null = null;
+  /** Bumped whenever this tab signs out or switches accounts, to discard stale in-flight renewals. */
+  private sessionGeneration = 0;
+  /** Most recent renewed session received from another tab over BroadcastChannel. */
+  private lastCrossTabSession: LoginResponse | null = null;
+  private readonly onStorage = (event: StorageEvent): void => this.handleStorageEvent(event);
 
   constructor(
     @Inject(ERNO_CONFIG) private config: ErnoConfig,
     private http: HttpClient,
     private db: ErnoDatabaseService,
   ) {
+    this.setupCrossTabSync();
     this.restoreSession();
   }
 
@@ -110,6 +134,14 @@ export class ErnoAuthService {
 
   /** The refresh currently in flight, if any. See `refresh()`. */
   private inFlightRefresh: Observable<LoginResponse> | null = null;
+
+  ngOnDestroy(): void {
+    this.channel?.close();
+    this.channel = null;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('storage', this.onStorage);
+    }
+  }
 
   /**
    * Register a cleanup function that wipes the application's own local stores on sign-out.
@@ -207,35 +239,39 @@ export class ErnoAuthService {
   }
 
   /**
-   * Exchange the refresh token for a fresh pair, sharing one in-flight request.
+   * Exchange the refresh token for a fresh pair, coordinating within and across tabs.
    *
-   * The server rotates refresh tokens: it deletes the row as it consumes it and
-   * rejects a replay, so two concurrent calls carrying the same token leave one
-   * holding a 401. `restoreSession()`, a route guard and the HTTP interceptor
-   * all reach for a refresh the moment an access token is missing, and on a cold
-   * load they reach at once — so they share a single call rather than race.
+   * Within one tab, concurrent callers share `inFlightRefresh`. Across tabs,
+   * `navigator.locks` serializes renewals when available and `BroadcastChannel`
+   * shares the renewed pair so a waiting tab adopts the stored result without
+   * sending its own old token. If two tabs still race (e.g. without Web Locks),
+   * a `401` on a token another tab already replaced never clears storage or wipes
+   * local data.
    *
-   * On a definitive rejection (`isFatalRefreshError`), clears the session and
-   * awaits wiping Erno and app stores before re-throwing so nothing leaks.
-   * Non-fatal errors (network failure, 404, 429, 5xx) leave session and data intact.
+   * On a definitive rejection (`isFatalRefreshError`) for the current token,
+   * clears the session (notifying other tabs) and awaits wiping Erno and app
+   * stores before re-throwing. Non-fatal errors (network failure, 404, 429, 5xx)
+   * leave session and data intact.
    */
   refresh(): Observable<LoginResponse> {
-    this.inFlightRefresh ??= this.http
-      .post<LoginResponse>(`${this.config.baseUrl}/api/auth/refresh`, {
-        refresh_token: this.refreshToken,
-      })
-      .pipe(
-        switchMap(res => this.applySession$(res)),
-        catchError(err => {
-          if (isFatalRefreshError(err)) {
-            this.clearSession();
-            return from(this.wipeLocalData()).pipe(switchMap(() => throwError(() => err)));
+    if (!this.inFlightRefresh) {
+      const tokenAtStart = this.refreshToken;
+      const accessAtStart = this.accessToken;
+      const userIdAtStart = this._currentUser.value?.id ?? null;
+      const generationAtStart = this.sessionGeneration;
+
+      const obs = this.runWithRefreshLock(() =>
+        this.executeRefresh(tokenAtStart, accessAtStart, userIdAtStart, generationAtStart, true),
+      ).pipe(
+        finalize(() => {
+          if (this.inFlightRefresh === obs) {
+            this.inFlightRefresh = null;
           }
-          return throwError(() => err);
         }),
-        finalize(() => (this.inFlightRefresh = null)),
         shareReplay({ bufferSize: 1, refCount: false }),
       );
+      this.inFlightRefresh = obs;
+    }
     return this.inFlightRefresh;
   }
 
@@ -284,17 +320,406 @@ export class ErnoAuthService {
     );
   }
 
-  private applySession$(res: LoginResponse): Observable<LoginResponse> {
-    if (!this.inFlightWipe && !this.db.getOwnerUserId) {
-      this.storeSession(res);
-      return of(res);
+  private runWithRefreshLock<T>(work: () => Observable<T>): Observable<T> {
+    const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+    if (!locks) {
+      return work();
     }
-    return from(this.applySession(res)).pipe(map(() => res));
+    return new Observable<T>(subscriber => {
+      let innerSub: Subscription | null = null;
+      let releaseLock: (() => void) | null = null;
+      let unsubscribed = false;
+      const done = () => {
+        releaseLock?.();
+        releaseLock = null;
+      };
+      void locks
+        .request(REFRESH_LOCK_NAME, () => {
+          if (unsubscribed) return Promise.resolve();
+          return new Promise<void>(resolve => {
+            releaseLock = resolve;
+            innerSub = work().subscribe({
+              next: value => subscriber.next(value),
+              error: err => {
+                subscriber.error(err);
+                done();
+              },
+              complete: () => {
+                subscriber.complete();
+                done();
+              },
+            });
+          });
+        })
+        .catch(err => {
+          if (!unsubscribed) subscriber.error(err);
+        });
+      return () => {
+        unsubscribed = true;
+        innerSub?.unsubscribe();
+        done();
+      };
+    });
   }
 
-  private async applySession(res: LoginResponse): Promise<void> {
+  private isRefreshStillValid(
+    expectedGeneration: number,
+    sentToken: string | null,
+    expectedUserId: string | null,
+    responseUserId?: string,
+  ): boolean {
+    if (this.sessionGeneration !== expectedGeneration) return false;
+    if (sentToken && localStorage.getItem(REFRESH_KEY) === null) return false;
+    const storedUser = readStoredUser();
+    if (expectedUserId && storedUser && storedUser.id !== expectedUserId) return false;
+    if (expectedUserId && responseUserId && responseUserId !== expectedUserId) return false;
+    return true;
+  }
+
+  private executeRefresh(
+    tokenAtStart: string | null,
+    accessAtStart: string | null,
+    userIdAtStart: string | null,
+    generationAtStart: number,
+    allowStaleRetry: boolean,
+  ): Observable<LoginResponse> {
+    const refreshUrl = `${this.config.baseUrl}/api/auth/refresh`;
+    const currentRefresh = this.refreshToken;
+    const storedUser = readStoredUser();
+
+    // This tab already transitioned sessions (signed out or logged in as someone
+    // else) while waiting for the lock: abort without touching the active session.
+    if (this.sessionGeneration !== generationAtStart) {
+      return throwError(
+        () => new HttpErrorResponse({ status: 401, statusText: 'Unauthorized', url: refreshUrl }),
+      );
+    }
+
+    // Another tab signed out or switched accounts in localStorage before notifying us.
+    if (
+      (tokenAtStart && !currentRefresh) ||
+      (userIdAtStart && storedUser && storedUser.id !== userIdAtStart)
+    ) {
+      this.clearLocalTabState();
+      return throwError(
+        () => new HttpErrorResponse({ status: 401, statusText: 'Unauthorized', url: refreshUrl }),
+      );
+    }
+
+    // Another tab already rotated the refresh token for this account.
+    if (tokenAtStart && currentRefresh && currentRefresh !== tokenAtStart) {
+      const adopted = this.tryAdoptCrossTabSession(currentRefresh, userIdAtStart, accessAtStart);
+      if (adopted) {
+        return of(adopted);
+      }
+      // `BroadcastChannel` delivers on a macrotask, so a tab waking from Web Locks
+      // can run before the other tab's `refreshed` message lands. Yield one turn
+      // before falling back to sending the newer stored refresh token.
+      if (this.channel) {
+        return timer(0).pipe(
+          switchMap(() => {
+            if (this.sessionGeneration !== generationAtStart) {
+              return throwError(
+                () =>
+                  new HttpErrorResponse({
+                    status: 401,
+                    statusText: 'Unauthorized',
+                    url: refreshUrl,
+                  }),
+              );
+            }
+            const refreshedAgain = this.refreshToken;
+            if (!refreshedAgain) {
+              this.clearLocalTabState();
+              return throwError(
+                () =>
+                  new HttpErrorResponse({
+                    status: 401,
+                    statusText: 'Unauthorized',
+                    url: refreshUrl,
+                  }),
+              );
+            }
+            const delayedAdopted = this.tryAdoptCrossTabSession(
+              refreshedAgain,
+              userIdAtStart,
+              accessAtStart,
+            );
+            if (delayedAdopted) {
+              return of(delayedAdopted);
+            }
+            return this.postRefresh(
+              refreshUrl,
+              refreshedAgain,
+              accessAtStart,
+              userIdAtStart,
+              allowStaleRetry,
+            );
+          }),
+        );
+      }
+      // Fall through and send `currentRefresh` (the newer stored token, not `tokenAtStart`).
+    }
+
+    return this.postRefresh(
+      refreshUrl,
+      currentRefresh,
+      accessAtStart,
+      userIdAtStart,
+      allowStaleRetry,
+    );
+  }
+
+  private postRefresh(
+    refreshUrl: string,
+    sentToken: string | null,
+    accessAtStart: string | null,
+    userIdAtStart: string | null,
+    allowStaleRetry: boolean,
+  ): Observable<LoginResponse> {
+    const storedUser = readStoredUser();
+    const sentGeneration = this.sessionGeneration;
+    const sentUserId = userIdAtStart ?? storedUser?.id ?? null;
+
+    return this.http
+      .post<LoginResponse>(refreshUrl, {
+        refresh_token: sentToken,
+      })
+      .pipe(
+        switchMap(res => {
+          // Never resurrect a signed-out session or overwrite a newly signed-in account.
+          if (!this.isRefreshStillValid(sentGeneration, sentToken, sentUserId, res.user?.id)) {
+            return throwError(
+              () =>
+                new HttpErrorResponse({
+                  status: 401,
+                  statusText: 'Unauthorized',
+                  url: refreshUrl,
+                }),
+            );
+          }
+          return this.applySession$(res, true, () =>
+            this.isRefreshStillValid(sentGeneration, sentToken, sentUserId, res.user?.id),
+          );
+        }),
+        catchError(err => {
+          if (!isFatalRefreshError(err)) {
+            return throwError(() => err);
+          }
+
+          // This tab already transitioned sessions while our POST was in flight:
+          // do NOT touch the new session or localStorage.
+          if (this.sessionGeneration !== sentGeneration) {
+            return throwError(() => err);
+          }
+
+          const latestRefresh = this.refreshToken;
+          const latestUser = readStoredUser();
+          const sameAccount =
+            !sentUserId || !latestUser || latestUser.id === sentUserId;
+
+          // Another tab already rotated this account's token while our POST was in flight.
+          if (sentToken && latestRefresh && latestRefresh !== sentToken && sameAccount) {
+            const adopted = this.tryAdoptCrossTabSession(
+              latestRefresh,
+              sentUserId,
+              accessAtStart,
+            );
+            if (adopted) {
+              return of(adopted);
+            }
+            if (allowStaleRetry) {
+              return this.executeRefresh(
+                latestRefresh,
+                accessAtStart,
+                sentUserId,
+                this.sessionGeneration,
+                false,
+              );
+            }
+            return throwError(() => err);
+          }
+
+          // Another tab already signed out (or switched accounts) while our POST was in flight.
+          // Drop this tab's in-memory session without touching localStorage or re-wiping.
+          if ((sentToken && !latestRefresh) || !sameAccount) {
+            this.clearLocalTabState();
+            return throwError(() => err);
+          }
+
+          // Genuinely revoked session: clear shared storage, notify other tabs, and wipe.
+          this.clearSession();
+          return from(this.wipeLocalData()).pipe(switchMap(() => throwError(() => err)));
+        }),
+      );
+  }
+
+  private tryAdoptCrossTabSession(
+    expectedRefresh: string,
+    userIdAtStart: string | null,
+    accessAtStart: string | null,
+  ): LoginResponse | null {
+    const storedUser = readStoredUser();
+    if (userIdAtStart && storedUser && storedUser.id !== userIdAtStart) {
+      return null;
+    }
+
+    if (
+      this.lastCrossTabSession &&
+      this.lastCrossTabSession.refresh_token === expectedRefresh &&
+      (!userIdAtStart || this.lastCrossTabSession.user.id === userIdAtStart)
+    ) {
+      const session = this.lastCrossTabSession;
+      sessionStorage.setItem(ACCESS_KEY, session.access_token);
+      this._currentUser.next(session.user);
+      this._authState.next('authenticated');
+      return session;
+    }
+
+    const currentAccess = this.accessToken;
+    if (
+      currentAccess &&
+      currentAccess !== accessAtStart &&
+      !jwtAccessTokenExpired(currentAccess) &&
+      storedUser &&
+      (!userIdAtStart || storedUser.id === userIdAtStart)
+    ) {
+      const session: LoginResponse = {
+        access_token: currentAccess,
+        refresh_token: expectedRefresh,
+        user: storedUser,
+      };
+      this._currentUser.next(storedUser);
+      this._authState.next('authenticated');
+      return session;
+    }
+
+    return null;
+  }
+
+  private setupCrossTabSync(): void {
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        this.channel = new BroadcastChannel(AUTH_CHANNEL_NAME);
+        this.channel.onmessage = (event: MessageEvent<AuthChannelMessage>) =>
+          this.handleChannelMessage(event.data);
+      } catch {
+        this.channel = null;
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('storage', this.onStorage);
+    }
+  }
+
+  private postChannelMessage(message: AuthChannelMessage): void {
+    try {
+      this.channel?.postMessage(message);
+    } catch {
+      // Ignore closed or unavailable channel errors.
+    }
+  }
+
+  private handleChannelMessage(message: AuthChannelMessage | null | undefined): void {
+    if (!message || typeof message !== 'object') return;
+    if (message.type === 'signed-out') {
+      this.clearLocalTabState();
+      return;
+    }
+    if (
+      message.type === 'refreshed' &&
+      message.session?.refresh_token &&
+      message.session?.access_token &&
+      message.session?.user?.id
+    ) {
+      // Ignore stale broadcasts if storage has already moved on or cleared.
+      if (localStorage.getItem(REFRESH_KEY) !== message.session.refresh_token) {
+        return;
+      }
+      const currentId = this._currentUser.value?.id ?? null;
+      if (currentId && currentId !== message.session.user.id) {
+        this.clearLocalTabState();
+        return;
+      }
+      if (currentId === message.session.user.id || this._authState.value === 'restoring') {
+        this.lastCrossTabSession = message.session;
+        sessionStorage.setItem(ACCESS_KEY, message.session.access_token);
+        this._currentUser.next(message.session.user);
+        this._authState.next('authenticated');
+      }
+    }
+  }
+
+  private handleStorageEvent(event: StorageEvent): void {
+    if (event.storageArea && event.storageArea !== localStorage) return;
+
+    if ((event.key === REFRESH_KEY || event.key === null) && event.newValue === null) {
+      this.clearLocalTabState();
+      return;
+    }
+
+    if (event.key === USER_KEY) {
+      if (event.newValue === null) {
+        if (!this.refreshToken) {
+          this.clearLocalTabState();
+        }
+        return;
+      }
+      try {
+        const nextUser = JSON.parse(event.newValue) as AuthUser;
+        if (this._currentUser.value && nextUser?.id !== this._currentUser.value.id) {
+          this.clearLocalTabState();
+        }
+      } catch {
+        // Ignore malformed user storage entries.
+      }
+      return;
+    }
+
+    if (event.key === REFRESH_KEY && event.newValue !== null) {
+      const storedUser = readStoredUser();
+      if (this._currentUser.value && storedUser && storedUser.id !== this._currentUser.value.id) {
+        this.clearLocalTabState();
+      }
+    }
+  }
+
+  private applySession$(
+    res: LoginResponse,
+    broadcastRefresh = false,
+    guard?: () => boolean,
+  ): Observable<LoginResponse> {
+    if (!this.inFlightWipe && !this.db.getOwnerUserId) {
+      if (guard && !guard()) {
+        return throwError(
+          () =>
+            new HttpErrorResponse({
+              status: 401,
+              statusText: 'Unauthorized',
+              url: `${this.config.baseUrl}/api/auth/refresh`,
+            }),
+        );
+      }
+      this.storeSession(res, broadcastRefresh);
+      return of(res);
+    }
+    return from(this.applySession(res, broadcastRefresh, guard)).pipe(map(() => res));
+  }
+
+  private async applySession(
+    res: LoginResponse,
+    broadcastRefresh: boolean,
+    guard?: () => boolean,
+  ): Promise<void> {
     while (this.inFlightWipe) {
       await this.inFlightWipe;
+    }
+    if (guard && !guard()) {
+      throw new HttpErrorResponse({
+        status: 401,
+        statusText: 'Unauthorized',
+        url: `${this.config.baseUrl}/api/auth/refresh`,
+      });
     }
 
     let previousOwner: string | null = null;
@@ -306,10 +731,26 @@ export class ErnoAuthService {
       }
     }
 
+    if (guard && !guard()) {
+      throw new HttpErrorResponse({
+        status: 401,
+        statusText: 'Unauthorized',
+        url: `${this.config.baseUrl}/api/auth/refresh`,
+      });
+    }
+
     // Only wipe when existing data belongs to a different account. Leaving
     // `previousOwner === null` untouched preserves guest data on first sign-in.
     if (previousOwner && previousOwner !== res.user.id) {
       await this.wipeLocalData();
+    }
+
+    if (guard && !guard()) {
+      throw new HttpErrorResponse({
+        status: 401,
+        statusText: 'Unauthorized',
+        url: `${this.config.baseUrl}/api/auth/refresh`,
+      });
     }
 
     if (this.db.setOwnerUserId) {
@@ -320,7 +761,15 @@ export class ErnoAuthService {
       }
     }
 
-    this.storeSession(res);
+    if (guard && !guard()) {
+      throw new HttpErrorResponse({
+        status: 401,
+        statusText: 'Unauthorized',
+        url: `${this.config.baseUrl}/api/auth/refresh`,
+      });
+    }
+
+    this.storeSession(res, broadcastRefresh);
   }
 
   private async ensureOwnerRecorded(userId: string): Promise<void> {
@@ -337,20 +786,52 @@ export class ErnoAuthService {
     }
   }
 
-  private storeSession(res: LoginResponse): void {
+  private storeSession(res: LoginResponse, broadcastRefresh = false): void {
+    const userChanged = this._currentUser.value?.id !== res.user.id;
+    if (!broadcastRefresh || userChanged) {
+      // Fresh sign-in or account switch: invalidate any stale in-flight renewal.
+      this.sessionGeneration++;
+      this.inFlightRefresh = null;
+    }
     sessionStorage.setItem(ACCESS_KEY, res.access_token);
     localStorage.setItem(REFRESH_KEY, res.refresh_token);
     localStorage.setItem(USER_KEY, JSON.stringify(res.user));
     this._currentUser.next(res.user);
     this._authState.next('authenticated');
+    if (broadcastRefresh) {
+      this.lastCrossTabSession = res;
+      this.postChannelMessage({ type: 'refreshed', session: res });
+    }
+  }
+
+  /**
+   * Drop this tab's in-memory session and access token after another tab signed
+   * out or switched accounts. Never touches `localStorage` or wipes IndexedDB,
+   * so data saved by a guest or the next account since is preserved.
+   */
+  private clearLocalTabState(): void {
+    this.lastCrossTabSession = null;
+    this.inFlightRefresh = null;
+    sessionStorage.removeItem(ACCESS_KEY);
+    this.sessionGeneration++;
+    if (this._currentUser.value !== null) {
+      this._currentUser.next(null);
+    }
+    if (this._authState.value !== 'anonymous') {
+      this._authState.next('anonymous');
+    }
   }
 
   private clearSession(): void {
+    this.lastCrossTabSession = null;
+    this.inFlightRefresh = null;
     sessionStorage.removeItem(ACCESS_KEY);
     localStorage.removeItem(REFRESH_KEY);
     localStorage.removeItem(USER_KEY);
+    this.sessionGeneration++;
     this._currentUser.next(null);
     this._authState.next('anonymous');
+    this.postChannelMessage({ type: 'signed-out' });
   }
 
   /**

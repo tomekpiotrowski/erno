@@ -16,6 +16,7 @@ Erno ships JWT-based authentication. Access tokens are short-lived (default 15 m
 secret = "<random 32+ byte string>"
 access_token_minutes = 15     # default
 refresh_token_days = 30       # default
+refresh_grace_seconds = 60    # default
 one_time_token_expiry_hours = 24
 ```
 
@@ -62,6 +63,14 @@ async fn get_profile(
 ## Token versioning
 
 Tokens carry a `ver` claim that is compared against the `token_version` stored on the user record. When a user logs out or changes their password, `token_version` is incremented, which immediately invalidates all previously issued tokens — no token blocklist needed.
+
+## Refresh token rotation and grace window
+
+`POST /auth/refresh` rotates refresh tokens so every renewal returns a fresh pair. Because clients wipe local data on a `401` from `/auth/refresh`, a lost renewal reply or two tabs renewing at once must not end a healthy sign-in.
+
+When a refresh token is first replaced, Erno keeps its `user_tokens` row for a fixed grace window (`refresh_grace_seconds`, default 60 seconds) by recording `replaced_at` and shortening `expires_at` to the end of that window. Retrying with the replaced token inside those 60 seconds returns a fresh working pair without extending the window. Once the window passes, the replaced token returns `401`.
+
+Rotated tokens share a `family_id`. Logging out with a refresh token deletes every token in that family — including any recently replaced predecessor still inside its grace window — while leaving other devices signed in. Logging out without a refresh token, resetting the password, or deleting the account deletes all active and replaced refresh tokens for the user immediately.
 
 ## Loading profile data
 

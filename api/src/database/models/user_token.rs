@@ -13,6 +13,10 @@ pub struct Model {
     pub token_hash: String,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
+    /// When this refresh token was first rotated; stays valid through the grace window.
+    pub replaced_at: Option<DateTime<Utc>>,
+    /// Session family shared across rotations so logout revokes replaced ancestors too.
+    pub family_id: Option<Uuid>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

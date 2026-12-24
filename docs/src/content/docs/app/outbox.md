@@ -226,7 +226,7 @@ provideErno({
 
 ## Sign-out
 
-Every sign-out (`logout()`, `deleteAccount()`, or a fatal error renewing the sign-in) wipes the outbox entries and held rows, wherever they live, alongside app-registered wipe hooks. So does signing in to a different account when an earlier wipe was interrupted. Only the signed-in user's entries are ever sent. See [Authentication](/app/authentication/#local-data-wipe-on-sign-out).
+Every sign-out (`logout()`, `deleteAccount()`, or a fatal error renewing the sign-in) wipes the outbox entries and held rows, wherever they live, alongside app-registered wipe hooks. A sign-out in another tab pauses this tab's outbox immediately without re-wiping local data, and incoming sync rows handed to `receive()` are ignored once signed out. Signing in to a different account when an earlier wipe was interrupted also wipes before completing sign-in. Only the signed-in user's entries are ever sent. See [Authentication](/app/authentication/#local-data-wipe-on-sign-out).
 
 ## See also
 
