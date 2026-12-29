@@ -1746,7 +1746,7 @@ dependencies = [
 
 [[package]]
 name = "erno"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "argon2",
  "async-stripe",
@@ -1807,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "erno-cli"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anstyle",
  "anstyle-query",
@@ -1832,7 +1832,7 @@ dependencies = [
 
 [[package]]
 name = "erno-error-reporting-types"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "chrono",
  "serde",
@@ -1842,7 +1842,7 @@ dependencies = [
 
 [[package]]
 name = "erno-test-utils"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "axum",
  "axum-test",
