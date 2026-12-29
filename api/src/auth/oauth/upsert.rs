@@ -128,21 +128,15 @@ mod tests {
     //! one open transaction on a single connection; a commit from the code
     //! under test would commit the test's data for good.
 
-    use axum::Router;
     use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
 
     use super::{upsert_oauth_user, REGISTRATION_CLOSED};
     use crate::app::App;
     use crate::auth::oauth::providers::{OauthProfile, OauthProvider};
     use crate::config::Registration;
-    use crate::database::migrations::Migrator;
     use crate::database::models::oauth_identity::ActiveModel as OauthIdentity;
     use crate::database::models::user::{Column, Entity as User};
-    use crate::tests::{no_fixtures, setup_test, test_boot, verified_user, TestUtils};
-
-    fn empty_router(_app: App) -> Router {
-        Router::new()
-    }
+    use crate::test_support::{setup_internal_test, verified_user, InternalTestUtils};
 
     fn profile(email: &str, email_verified: bool) -> OauthProfile {
         OauthProfile {
@@ -152,14 +146,14 @@ mod tests {
         }
     }
 
-    async fn closed() -> (TestUtils, App) {
-        let test = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+    async fn closed() -> (InternalTestUtils, App) {
+        let test = setup_internal_test().await;
         let mut app = test.app();
         app.config.auth.registration = Registration::Closed;
         (test, app)
     }
 
-    async fn users_with(test: &TestUtils, email: &str) -> u64 {
+    async fn users_with(test: &InternalTestUtils, email: &str) -> u64 {
         User::find()
             .filter(Column::Email.eq(email))
             .count(&test.db)

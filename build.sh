@@ -7,8 +7,8 @@
 #   ./build.sh test           run the Rust test suites
 #   ./build.sh help           list every target
 #
-# api/, cli/ and error-reporting-types/ are members of one cargo workspace (see
-# the root Cargo.toml); app/ and docs/ are Bun projects. This
+# api/, cli/, error-reporting-types/ and test-utils/ are members of one cargo
+# workspace (see the root Cargo.toml); app/ and docs/ are Bun projects. This
 # script is the one entry point across all of them.
 
 set -euo pipefail
@@ -56,13 +56,15 @@ run_test() {
     # No database, no I/O: the contract both halves of error reporting agree on.
     step "Testing error-reporting-types"
     cargo test -p erno-error-reporting-types
+    step "Testing test-utils"
+    cargo test -p erno-test-utils
     # api tests need PostgreSQL at postgres://erno:erno@localhost/erno
     # (api/config/test.toml).
     step "Testing api"
     cargo test -p erno --all-features
     # Without the optional `stripe` and `s3` features: what a lean application builds.
     step "Testing api without optional features"
-    cargo test -p erno --no-default-features --features test-utils
+    cargo test -p erno --no-default-features
     step "Testing cli"
     cargo test -p erno-cli
     ensure_node_modules app
@@ -76,7 +78,7 @@ run_check() {
     step "Running clippy"
     cargo clippy --workspace --all-features --all-targets -- -D warnings
     step "Running clippy on api without optional features"
-    cargo clippy -p erno --no-default-features --features test-utils --all-targets -- -D warnings
+    cargo clippy -p erno --no-default-features --all-targets -- -D warnings
 }
 
 run_fmt() {

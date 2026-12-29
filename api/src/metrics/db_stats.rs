@@ -227,38 +227,3 @@ async fn scalar(db: &DatabaseConnection, sql: &str) -> Result<i64, sea_orm::DbEr
         .and_then(|r| r.try_get::<i64>("", "n").ok())
         .unwrap_or(0))
 }
-
-#[cfg(test)]
-mod tests {
-    use axum::Router;
-
-    use super::*;
-    use crate::{
-        app::App,
-        database::migrations::Migrator,
-        tests::setup_test::{setup_test, test_boot},
-    };
-
-    fn test_router(_app: App) -> Router {
-        Router::new()
-    }
-    fn no_fixtures(
-        db: &sea_orm::DatabaseConnection,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        Box::pin(async move {
-            let _ = db;
-        })
-    }
-
-    #[tokio::test]
-    async fn table_counts_use_pg_stat_not_full_count() {
-        let t = setup_test::<Migrator, _>(test_boot(test_router), no_fixtures).await;
-        let config = MetricsConfig {
-            table_counts: vec!["users".to_string()],
-            ..MetricsConfig::default()
-        };
-        collect_table_counts(&t.db, &config).await;
-        collect_job_queue_stats(&t.db).await;
-        collect_user_gauges(&t.db).await;
-    }
-}

@@ -1763,13 +1763,14 @@ dependencies = [
  "config",
  "cron",
  "dashmap",
+ "email_address",
  "erno-error-reporting-types",
+ "erno-test-utils",
  "fastrand 2.3.0",
  "futures-util",
  "jsonwebtoken",
  "lets_expect",
  "lettre",
- "libc",
  "log",
  "metrics",
  "metrics-exporter-prometheus",
@@ -1837,6 +1838,28 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid 1.19.0",
+]
+
+[[package]]
+name = "erno-test-utils"
+version = "0.8.0"
+dependencies = [
+ "axum",
+ "axum-test",
+ "chrono",
+ "config",
+ "erno",
+ "lets_expect",
+ "lettre",
+ "libc",
+ "sea-orm",
+ "sea-orm-migration",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.17",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

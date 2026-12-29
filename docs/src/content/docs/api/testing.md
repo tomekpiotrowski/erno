@@ -24,11 +24,11 @@ The Angular app has its own three types (unit, feature, e2e). See [Getting start
 
 ```toml
 [dev-dependencies]
-erno = { git = "https://github.com/tomekpiotrowski/erno", features = ["test-utils"] }
+erno-test-utils = { git = "https://github.com/tomekpiotrowski/erno" }
 ```
 
 ```rust
-use erno::tests::{no_fixtures, setup_test};
+use erno_test_utils::{no_fixtures, setup_test};
 
 #[tokio::test]
 async fn health_is_public() {
@@ -37,6 +37,18 @@ async fn health_is_public() {
     assert_eq!(response.status_code(), 200);
 }
 ```
+
+The test helpers are a crate of their own, not a feature of `erno`, so that `cargo test` and `cargo build` compile `erno` and everything below it only once. That also needs these settings in the `Cargo.toml` at the root of your build:
+
+```toml
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.build-override]
+debug = "line-tables-only"
+```
+
+Without them Cargo drops debug information from crates that only macros use, but keeps it once a test dependency uses the same crates, and so compiles them and everything above them twice. Backtraces still show files and lines. Set both to `true` when you need to inspect variables in a debugger. Features you turn on only in `[dev-dependencies]` for a crate `erno` also uses have the same effect, so keep those equal too.
 
 Each call creates a one-connection pool and `BEGIN`. Dropping `TestUtils` issues `ROLLBACK`. Schema drop + migrate + optional fixtures run once per process.
 
@@ -56,14 +68,14 @@ Rust tests have no hook that runs after the last test, so a run's database stays
 
 Without admin access, as in continuous integration, or if creating the database fails, tests use the database in `config/test.toml` exactly as before. A failure is printed with the reason. The same happens when the address in `config/test.toml` names no role, because there would be no one to give the database to.
 
-`erno::tests::test_boot(router)` builds a minimal `BootConfig<()>` for this crate's own tests.
+`erno_test_utils::test_boot(router)` builds a minimal `BootConfig<()>` for this crate's own tests.
 
 ## Factories, not YAML fixtures
 
 Request specs need per-example rows. Use factories:
 
 ```rust
-use erno::tests::{bearer, no_fixtures, setup_test, verified_user};
+use erno_test_utils::{bearer, no_fixtures, setup_test, verified_user};
 
 #[tokio::test]
 async fn list_is_owner_only() {

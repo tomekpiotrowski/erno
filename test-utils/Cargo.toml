@@ -1,0 +1,27 @@
+[package]
+name = "erno-test-utils"
+version.workspace = true
+edition.workspace = true
+authors = ["Erno Contributors"]
+description = "Test harness, per-process test database isolation, factories, and assertions for Erno applications"
+license = "MIT"
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+erno = { path = "../api", default-features = false }
+axum = { workspace = true }
+axum-test = { workspace = true }
+chrono = { workspace = true }
+config_rs = { workspace = true }
+lets_expect = { workspace = true }
+lettre = { workspace = true }
+libc = { workspace = true }
+sea-orm = { workspace = true }
+sea-orm-migration = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

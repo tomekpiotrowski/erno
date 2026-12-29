@@ -101,15 +101,15 @@ These are live against the process's pool. In-flight requests can fail across a 
 
 ## Test utilities
 
-Request-spec helpers (`setup_test`, factories, `TestUtils`) live behind the `test-utils` feature. They boot from your [`BootConfig`](/api/boot/) and wrap each example in a rolled-back transaction. See **[Testing](/api/testing/)** for the full guide.
+Request-spec helpers (`setup_test`, factories, `TestUtils`) live in the `erno-test-utils` crate. They boot from your [`BootConfig`](/api/boot/) and wrap each example in a rolled-back transaction. See **[Testing](/api/testing/)** for the full guide.
 
 ```toml
 [dev-dependencies]
-erno = { git = "https://github.com/tomekpiotrowski/erno", features = ["test-utils"] }
+erno-test-utils = { git = "https://github.com/tomekpiotrowski/erno" }
 ```
 
 ```rust
-use erno::tests::{no_fixtures, setup_test};
+use erno_test_utils::{no_fixtures, setup_test};
 
 #[tokio::test]
 async fn health_is_public() {

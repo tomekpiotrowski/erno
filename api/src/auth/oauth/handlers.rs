@@ -636,17 +636,11 @@ async fn verify_apple_id_token(
 mod tests {
     use super::*;
     use crate::auth::oauth::state::sign_state_with_nonce;
-    use crate::database::migrations::Migrator;
-    use crate::tests::{no_fixtures, setup_test, test_boot};
-    use axum::Router;
-
-    fn empty_router(_app: App) -> Router {
-        Router::new()
-    }
+    use crate::test_support::setup_internal_test;
 
     #[tokio::test]
     async fn callback_rejects_missing_or_mismatched_state_cookie() {
-        let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+        let t = setup_internal_test().await;
         let (signed_state, _nonce) =
             sign_state_with_nonce(&t.app().config.auth.secret, OauthProvider::Google);
 

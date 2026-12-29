@@ -643,23 +643,12 @@ mod tests {
     // --- DB-backed tests for the worker's failure/retry path ---
 
     use crate::jobs::{Job, JobError};
+    use crate::test_support::{setup_internal_test, InternalTestUtils};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    fn no_router(_app: crate::app::App) -> axum::Router {
-        axum::Router::new()
-    }
-
-    fn no_fixtures(
-        db: &sea_orm::DatabaseConnection,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        Box::pin(async move {
-            let _ = db;
-        })
-    }
-
     fn test_app(
-        t: &crate::tests::setup_test::TestUtils,
+        t: &InternalTestUtils,
         handler: Option<Arc<dyn crate::jobs::failure_handler::JobFailureHandler>>,
     ) -> crate::app::App {
         crate::app::App {
@@ -757,11 +746,7 @@ mod tests {
             }
         }
 
-        let t = crate::tests::setup_test::setup_test::<crate::database::migrations::Migrator, _>(
-            crate::tests::setup_test::test_boot(no_router),
-            no_fixtures,
-        )
-        .await;
+        let t = setup_internal_test().await;
 
         let app_calls = Arc::new(AtomicUsize::new(0));
         let app = test_app(&t, Some(Arc::new(RecordingHandler(app_calls.clone()))));
@@ -818,11 +803,7 @@ mod tests {
             }
         }
 
-        let t = crate::tests::setup_test::setup_test::<crate::database::migrations::Migrator, _>(
-            crate::tests::setup_test::test_boot(no_router),
-            no_fixtures,
-        )
-        .await;
+        let t = setup_internal_test().await;
         let app = test_app(&t, None);
 
         let mut registry = JobRegistry::<()>::new();

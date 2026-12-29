@@ -19,6 +19,10 @@
 //! not apply to `cargo test --workspace` from the repo root. This guard is what
 //! turns that silent gap into a named failure.
 
+use std::env;
+use std::num::NonZero;
+use std::thread;
+
 /// Where the effective thread count came from. Reported in the panic message,
 /// because "you passed the wrong flag" and "you ran from the wrong directory"
 /// need different fixes.
@@ -70,16 +74,16 @@ pub fn resolve_test_threads(
 /// Panic unless this test binary is running on a single thread.
 ///
 /// Call it from the suite's own setup helper. It is deliberately **opt-in**:
-/// [`super::setup_test()`] never calls it, so parallel-safe suites are unaffected.
+/// [`crate::setup_test()`] never calls it, so parallel-safe suites are unaffected.
 ///
 /// # Panics
 ///
 /// When more than one test thread is in use, with a message naming the cause
 /// and every way to fix it.
 pub fn require_single_test_thread(suite: &str) {
-    let args: Vec<String> = std::env::args().collect();
-    let env = std::env::var("RUST_TEST_THREADS").ok();
-    let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let args: Vec<String> = env::args().collect();
+    let env = env::var("RUST_TEST_THREADS").ok();
+    let available = thread::available_parallelism().map_or(1, NonZero::get);
 
     let (threads, source) = resolve_test_threads(&args, env.as_deref(), available);
     if threads <= 1 {

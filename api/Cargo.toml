@@ -19,7 +19,6 @@ default = ["stripe", "s3"]
 stripe = ["dep:async-stripe"]
 # The S3-compatible file storage backend. Local storage does not need it.
 s3 = ["dep:aws-sdk-s3", "dep:aws-config"]
-test-utils = ["dep:axum-test", "dep:lets_expect", "dep:libc"]
 
 [dependencies]
 erno-error-reporting-types = { workspace = true }
@@ -36,7 +35,12 @@ cron = "0.12"
 dashmap = "6.1"
 fastrand = "2.1"
 jsonwebtoken = "9.3"
-lettre = { version = "0.11.4", features = ["tokio1", "tokio1-native-tls", "builder", "smtp-transport", "serde"] }
+lettre = { workspace = true }
+# Not used directly. `lettre` turns this crate's default features off and
+# `axum-test` (through `erno-test-utils`) turns them on, which would make every
+# application rebuild `lettre` and `erno` when switching between `cargo test`
+# and `cargo build`. Checked by `test-utils/tests/feature_alignment.rs`.
+email_address = "0.2"
 log = "0.4.27"
 rand = { workspace = true }
 sea-orm = { workspace = true }
@@ -45,12 +49,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { version = "0.8", features = ["postgres"] }
 strum = { version = "0.26.3", features = ["derive"] }
-thiserror = "2.0.12"
+thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "signal"] }
 tower = "0.5"
 tower-http = { version = "0.6.6", features = ["cors", "catch-panic"] }
 tracing = { workspace = true }
-tracing-subscriber = { version = "0.3.19", features = ["env-filter", "time", "local-time"] }
+tracing-subscriber = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 opentelemetry-otlp = { workspace = true }
@@ -67,10 +71,6 @@ aws-sdk-s3 = { version = "1", optional = true }
 aws-config = { version = "1", optional = true }
 bytes = "1"
 reqwest = { workspace = true }
-axum-test = { workspace = true, optional = true }
-lets_expect = { workspace = true, optional = true }
-# Process and host checks for the per-run test databases (`test-utils`).
-libc = { version = "0.2", optional = true }
 metrics = "0.24"
 mime_guess = "2"
 metrics-exporter-prometheus = "0.16"
@@ -80,6 +80,14 @@ prost = "0.14"
 
 [dev-dependencies]
 axum-test = { workspace = true }
-libc = "0.2"
+erno-test-utils = { workspace = true }
+lets_expect = { workspace = true }
 toml = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
+
+# There is no build script. This lines up features the same way as
+# `email_address` above, for the separate copy of `tokio` that `sqlx` uses inside
+# its macros: `lets_expect` turns `macros` on there during tests, and without
+# this line `sea-orm` and `erno` would be compiled again for `cargo build`.
+[build-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros"] }

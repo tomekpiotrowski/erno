@@ -6,7 +6,7 @@
 //! ("migration file ... is missing"), and two APIs on one database took each
 //! other's jobs, so verification emails landed in the wrong mock inbox.
 //!
-//! The first [`setup_test`](super::setup_test()) in a process creates
+//! The first [`setup_test`](crate::setup_test()) in a process creates
 //! `<test database>_run_<process id>` with the admin role from
 //! `ERNO_ADMIN_DATABASE_URL` or `~/.erno/config.toml`, and labels it with a
 //! comment naming this machine and process. Rust tests have no hook that runs
@@ -17,9 +17,14 @@
 //! `erno test` and `erno clean` read and write the same label, so the format in
 //! [`run_label`] must not change without changing the CLI as well.
 
+use std::env;
+use std::fs;
+use std::io::Error as IoError;
 use std::path::{Path, PathBuf};
+use std::process;
 use std::time::Duration;
 
+use config_rs::{Config as RawConfig, File as ConfigFile, FileFormat};
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, DbErr,
     Statement,
@@ -156,8 +161,8 @@ pub fn admin_url_from(variable: Option<String>, home: Option<&Path>) -> Option<S
     if !file.is_file() {
         return None;
     }
-    config_rs::Config::builder()
-        .add_source(config_rs::File::from(file).format(config_rs::FileFormat::Toml))
+    RawConfig::builder()
+        .add_source(ConfigFile::from(file).format(FileFormat::Toml))
         .build()
         .ok()?
         .get_string("postgres.admin_url")
@@ -166,8 +171,8 @@ pub fn admin_url_from(variable: Option<String>, home: Option<&Path>) -> Option<S
 }
 
 fn admin_url() -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    admin_url_from(std::env::var(ADMIN_URL_VARIABLE).ok(), home.as_deref())
+    let home = env::var_os("HOME").map(PathBuf::from);
+    admin_url_from(env::var(ADMIN_URL_VARIABLE).ok(), home.as_deref())
 }
 
 /// Double-quote a Postgres identifier.
@@ -188,7 +193,7 @@ fn quote_literal(text: &str) -> String {
 #[must_use]
 pub fn host_name() -> String {
     let name = machine_name();
-    match std::fs::read_link("/proc/self/ns/pid") {
+    match fs::read_link("/proc/self/ns/pid") {
         Ok(namespace) => format!("{name}/{}", namespace.display()),
         Err(_) => name,
     }
@@ -206,8 +211,8 @@ fn machine_name() -> String {
             return String::from_utf8_lossy(&buffer[..end]).into_owned();
         }
     }
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
+    env::var("HOSTNAME")
+        .or_else(|_| env::var("COMPUTERNAME"))
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
@@ -226,7 +231,7 @@ pub fn process_alive(pid: u32) -> bool {
         if unsafe { libc::kill(pid, 0) } == 0 {
             return true;
         }
-        std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        IoError::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
     #[cfg(not(unix))]
     {
@@ -477,7 +482,7 @@ async fn test_database_url_with(admin_url: Option<String>, configured: &str) -> 
     let Some(admin_url) = admin_url else {
         return configured.to_string();
     };
-    match create_fresh_database(&admin_url, configured, &host_name(), std::process::id()).await {
+    match create_fresh_database(&admin_url, configured, &host_name(), process::id()).await {
         Ok(url) => url,
         Err(e) => {
             eprintln!("erno: using the shared test database, because a fresh one failed: {e}");
@@ -489,12 +494,13 @@ async fn test_database_url_with(admin_url: Option<String>, configured: &str) -> 
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use lets_expect::lets_expect;
     use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
     use super::*;
-    use crate::tests::setup_test::test_database_url_for_process;
+    use crate::setup_test::test_database_url_for_process;
 
     fn only_process_1_runs(pid: u32) -> bool {
         pid == 1
@@ -603,17 +609,17 @@ mod tests {
 
     /// A temporary home with an optional `~/.erno/config.toml`.
     fn home_with(config: Option<&str>) -> PathBuf {
-        let home = std::env::temp_dir().join(format!(
+        let home = env::temp_dir().join(format!(
             "erno-test-home-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(home.join(".erno")).unwrap();
+        fs::create_dir_all(home.join(".erno")).unwrap();
         if let Some(config) = config {
-            std::fs::write(home.join(".erno").join("config.toml"), config).unwrap();
+            fs::write(home.join(".erno").join("config.toml"), config).unwrap();
         }
         home
     }
@@ -641,7 +647,7 @@ mod tests {
         }
 
         expect(process_alive(pid)) {
-            when(pid = std::process::id()) as this_process { to be_true }
+            when(pid = process::id()) as this_process { to be_true }
             when(pid = finished_process()) as a_finished_process { to be_false }
         }
     }
@@ -655,9 +661,13 @@ mod tests {
     }
 
     fn configured_url() -> String {
-        crate::boot::read_config::<()>(&crate::environment::Environment::Test)
-            .database
-            .url
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../api/config/test.toml");
+        RawConfig::builder()
+            .add_source(ConfigFile::from(path).format(FileFormat::Toml))
+            .build()
+            .expect("read api/config/test.toml")
+            .get_string("database.url")
+            .expect("database.url in api/config/test.toml")
     }
 
     async fn exists(admin: &DatabaseConnection, name: &str) -> bool {
@@ -821,7 +831,7 @@ mod tests {
                 database_name(&used),
                 Some(run_database_name(
                     &database_name(&configured).unwrap(),
-                    std::process::id()
+                    process::id()
                 ))
             );
         } else {

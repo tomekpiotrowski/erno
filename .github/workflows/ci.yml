@@ -34,7 +34,7 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-features --all-targets -- -D warnings
       - name: Run clippy on api without optional features
-        run: cargo clippy -p erno --no-default-features --features test-utils --all-targets -- -D warnings
+        run: cargo clippy -p erno --no-default-features --all-targets -- -D warnings
 
   test:
     name: Test
@@ -64,7 +64,10 @@ jobs:
         run: cargo test -p erno --all-features
 
       - name: Test api without optional features
-        run: cargo test -p erno --no-default-features --features test-utils
+        run: cargo test -p erno --no-default-features
+
+      - name: Test test-utils
+        run: cargo test -p erno-test-utils
 
       - name: Test cli
         run: cargo test -p erno-cli
@@ -77,7 +80,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Check documentation
-        run: cargo doc -p erno --no-deps --all-features
+        run: cargo doc -p erno -p erno-test-utils --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
 

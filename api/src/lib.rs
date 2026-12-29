@@ -43,5 +43,5 @@ pub mod tracing_otel;
 pub mod web_app;
 pub mod websocket;
 
-#[cfg(any(test, feature = "test-utils"))]
-pub mod tests;
+#[cfg(test)]
+mod test_support;

@@ -11,7 +11,7 @@
 # `cli/templates/` is excluded because it holds scaffold templates whose
 # Cargo.toml carries `{{name}}` placeholders and is not valid to cargo.
 [workspace]
-members  = ["api", "cli", "error-reporting-types"]
+members  = ["api", "cli", "error-reporting-types", "test-utils"]
 exclude  = ["cli/templates", "target"]
 resolver = "2"
 
@@ -25,6 +25,10 @@ rust-version = "1.88.0"
 # erno-monitoring repository are deployed separately and must agree on these
 # shapes, so neither owns them.
 erno-error-reporting-types = { path = "error-reporting-types" }
+# Test harness, per-process database isolation, factories, and HTTP assertions
+# for Erno applications. Kept in a separate crate so `cargo test` and
+# `cargo build` compile `erno` with identical features.
+erno-test-utils = { path = "test-utils" }
 # Shared by all three crates.
 reqwest    = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde      = { version = "1.0.219", features = ["derive"] }
@@ -41,12 +45,16 @@ chrono            = { version = "0.4", features = ["serde"] }
 clap              = { version = "4.5", features = ["derive"] }
 config_rs         = { package = "config", git = "https://github.com/rust-cli/config-rs.git", tag = "v0.15.13" }
 lets_expect       = "0.5.1"
+lettre            = { version = "0.11.4", features = ["tokio1", "tokio1-native-tls", "builder", "smtp-transport", "serde"] }
+libc              = "0.2"
 rand              = "0.8"
 sea-orm           = { version = "1.1.0", features = ["sqlx-postgres", "runtime-tokio", "macros", "with-uuid", "with-time"] }
 sea-orm-migration = { version = "1.1.14", features = ["sqlx-postgres"] }
+thiserror         = "2.0.12"
 toml              = "0.8"
 serde_yaml        = "0.9"
 tracing           = "0.1.41"
+tracing-subscriber = { version = "0.3.19", features = ["env-filter", "time", "local-time"] }
 uuid              = { version = "1.12", features = ["v4", "serde"] }
 
 # OpenTelemetry — one set of versions so api/cli/monitoring cannot drift.

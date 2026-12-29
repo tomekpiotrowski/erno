@@ -9,7 +9,7 @@ cargo clippy --all-features
 cargo fmt
 ```
 
-`test-utils` is required to compile tests. Rate limiting and email sending are off in test.
+Integration tests use `erno-test-utils` (`../test-utils/`). Rate limiting and email sending are off in test.
 
 Consuming apps boot via `app.rs`. Config is TOML per environment in `config/`.
 

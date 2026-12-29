@@ -1,39 +1,61 @@
-use crate::{
-    app::App,
-    app_info::AppInfo,
-    auth::jwt::generate_token,
-    boot::{read_config, BootConfig},
-    config::Config,
-    database::models::user,
-    environment::Environment,
-    jobs::job_registry::JobRegistry,
-    mailer::Mailer,
-    password::hash_password,
-    rate_limiting::RateLimitState,
-    router::router,
-    tests::test_database::test_database_url,
-    websocket::connections::Connections,
-};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Once};
+
 use axum::Router;
+use axum_test::TestServer;
 use chrono::Utc;
-use lettre::{transport::smtp::authentication::Credentials, AsyncSmtpTransport, Tokio1Executor};
-use sea_orm::{ActiveModelTrait, ConnectOptions, ConnectionTrait, Set, Statement};
+use erno::app::App;
+use erno::app_info::AppInfo;
+use erno::auth::jwt::generate_token;
+use erno::boot::{read_config, BootConfig};
+use erno::config::{Config, EmailConfig};
+use erno::database::models::user;
+use erno::database::setup_database_connection;
+use erno::dev::migrations::install as install_dev_migrations;
+use erno::environment::Environment;
+use erno::error_reporting::reporter::ErrorReporter;
+use erno::job_queue::{EnqueuedJob, JobQueue};
+use erno::jobs::job_registry::JobRegistry;
+use erno::jobs::{Job, JobError};
+use erno::mailer::{Mailer, MockEmailRecord};
+use erno::metrics::collector::CollectorRegistry;
+use erno::metrics::setup_metrics;
+use erno::password::hash_password;
+use erno::rate_limiting::rate_limit_state::RateLimitConfig;
+use erno::rate_limiting::RateLimitState;
+use erno::router::router;
+use erno::shutdown::Shutdown;
+use erno::storage::FileStorage;
+use erno::sync::registry::SyncRegistry;
+use erno::websocket::connections::Connections;
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::{AsyncSmtpTransport, Tokio1Executor};
+use sea_orm::{
+    ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbErr, Set,
+    Statement,
+};
 use sea_orm_migration::MigratorTrait;
 use serde::de::DeserializeOwned;
+use serde::Serialize;
+use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
-use tracing::debug;
+use tracing::{debug, error, info, trace};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{fmt, registry, EnvFilter};
+
+use crate::test_database::test_database_url;
 
 static DB_SCHEMA_INITIALIZED: OnceCell<()> = OnceCell::const_new();
 static TEST_DATABASE_URL: OnceCell<String> = OnceCell::const_new();
-static TRACING_INITIALIZED: std::sync::Once = std::sync::Once::new();
+static TRACING_INITIALIZED: Once = Once::new();
 
 fn init_tracing() {
     TRACING_INITIALIZED.call_once(|| {
-        use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
-
-        tracing_subscriber::registry()
+        registry()
             .with(EnvFilter::from_default_env())
-            .with(tracing_subscriber::fmt::layer().with_test_writer())
+            .with(fmt::layer().with_test_writer())
             .init();
     });
 }
@@ -41,14 +63,10 @@ fn init_tracing() {
 /// A fixture loader inserts committed baseline rows once, before any test
 /// transaction. Prefer [`verified_user`] and other factories for per-example data.
 pub type FixtureLoader =
-    for<'a> fn(
-        &'a sea_orm::DatabaseConnection,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+    for<'a> fn(&'a DatabaseConnection) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 /// Empty [`FixtureLoader`] — the usual choice.
-pub fn no_fixtures(
-    db: &sea_orm::DatabaseConnection,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+pub fn no_fixtures(db: &DatabaseConnection) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
     Box::pin(async move {
         let _ = db;
     })
@@ -66,7 +84,7 @@ pub fn test_boot(app_router: fn(App) -> Router) -> BootConfig {
 
 /// Fallback when the test role cannot `DROP SCHEMA public` (DB owned by another
 /// role). Drops tables, sequences, and types in `public` that this role owns.
-async fn drop_owned_public_objects(db: &sea_orm::DatabaseConnection) -> Result<(), sea_orm::DbErr> {
+async fn drop_owned_public_objects(db: &DatabaseConnection) -> Result<(), DbErr> {
     db.execute_unprepared(
         r#"
         DO $$
@@ -123,7 +141,7 @@ async fn drop_owned_public_objects(db: &sea_orm::DatabaseConnection) -> Result<(
 /// The database this test program runs on: its own fresh one when possible.
 ///
 /// Decided once per process; every later call returns the same URL. See
-/// [`test_database`](super::test_database).
+/// [`test_database`](crate::test_database).
 pub async fn test_database_url_for_process(configured: &str) -> String {
     TEST_DATABASE_URL
         .get_or_init(|| test_database_url(configured))
@@ -142,9 +160,6 @@ where
 }
 
 async fn initialize_database_schema<AppMigrator: MigratorTrait>(fixture_loader: FixtureLoader) {
-    use crate::database::setup_database_connection;
-    use tracing::{debug, error, info, trace};
-
     info!("Initializing test database schema (one-time setup)");
 
     trace!("Reading test configuration");
@@ -203,7 +218,7 @@ where
     ExtraConfig: Clone + Send + Sync + DeserializeOwned + Default + 'static,
 {
     init_tracing();
-    crate::dev::migrations::install::<AppMigrator>();
+    install_dev_migrations::<AppMigrator>();
 
     debug!("Setting up test");
 
@@ -226,7 +241,7 @@ where
         options.max_connections(1);
         options.min_connections(1);
 
-        sea_orm::Database::connect(options)
+        Database::connect(options)
             .await
             .expect("Failed to connect to the database")
     };
@@ -237,8 +252,8 @@ where
         .expect("Failed to begin transaction");
 
     let mailer = match &app_config.email {
-        crate::config::EmailConfig::Mock => crate::mailer::Mailer::mock(),
-        crate::config::EmailConfig::Smtp {
+        EmailConfig::Mock => Mailer::mock(),
+        EmailConfig::Smtp {
             host,
             port,
             username,
@@ -254,36 +269,34 @@ where
                     .credentials(Credentials::new(username.clone(), password.clone()));
             }
 
-            crate::mailer::Mailer::smtp(mailer_builder.build())
+            Mailer::smtp(mailer_builder.build())
         }
     };
 
-    let job_queue = crate::job_queue::JobQueue::mock();
+    let job_queue = JobQueue::mock();
 
-    let rate_limit_state = crate::rate_limiting::RateLimitState::new(
-        crate::rate_limiting::rate_limit_state::RateLimitConfig::default(),
-    );
+    let rate_limit_state = RateLimitState::new(RateLimitConfig::default());
 
     let websocket_connections = Connections::new();
 
     let app = App {
-        shutdown: crate::shutdown::Shutdown::never(),
+        shutdown: Shutdown::never(),
         config: app_config.clone(),
         environment,
         db: db.clone(),
         mailer: mailer.clone(),
         job_queue: job_queue.clone(),
-        sync_registry: std::sync::Arc::new(boot.sync_registry),
+        sync_registry: Arc::new(boot.sync_registry),
         rate_limit_state,
         websocket_connections: websocket_connections.clone(),
-        storage: crate::storage::FileStorage::mock(),
-        prometheus_handle: crate::metrics::setup_metrics(),
-        metrics_collectors: std::sync::Arc::new(boot.metrics_collectors),
+        storage: FileStorage::mock(),
+        prometheus_handle: setup_metrics(),
+        metrics_collectors: Arc::new(boot.metrics_collectors),
         job_failure_handler: boot.job_failure_handler,
         user_data_deleter: boot.user_data_deleter,
         // Tests never reach out to a collector; the reporting paths are
         // covered by unit tests and by the monitoring crate's request tests.
-        error_reporter: crate::error_reporting::reporter::ErrorReporter::disabled(),
+        error_reporter: ErrorReporter::disabled(),
         skip_default_cors: boot.skip_default_cors,
         websocket_request_handler: boot.websocket_request,
         web_app: boot.web_app,
@@ -298,7 +311,7 @@ where
     let test_router = router(app, boot.app_router);
 
     debug!("Creating test server");
-    let server = axum_test::TestServer::new(test_router).expect("Failed to create test server");
+    let server = TestServer::new(test_router).expect("Failed to create test server");
 
     TestUtils {
         server,
@@ -311,28 +324,24 @@ where
     }
 }
 
-/// Wrapper around `axum_test::TestServer` that also provides database access for tests.
+/// Wrapper around `TestServer` that also provides database access for tests.
 ///
 /// Each test gets its own single-connection pool with a transaction that rolls
 /// back on drop.
 pub struct TestUtils {
-    pub server: axum_test::TestServer,
-    pub db: sea_orm::DatabaseConnection,
+    pub server: TestServer,
+    pub db: DatabaseConnection,
     pub mailer: Mailer,
-    pub job_queue: crate::job_queue::JobQueue,
+    pub job_queue: JobQueue,
     /// The same `Connections` instance the app uses — lets tests observe
     /// live share fan-in/fan-out triggered by handlers.
     pub websocket_connections: Connections,
-    pub config: crate::config::Config,
-    pub environment: crate::environment::Environment,
+    pub config: Config,
+    pub environment: Environment,
 }
 
 /// Insert a verified email/password user.
-pub async fn verified_user(
-    db: &sea_orm::DatabaseConnection,
-    email: &str,
-    password: &str,
-) -> user::Model {
+pub async fn verified_user(db: &DatabaseConnection, email: &str, password: &str) -> user::Model {
     user::ActiveModel {
         email: Set(email.to_string()),
         password_hash: Set(Some(hash_password(password).expect("hash password"))),
@@ -345,11 +354,7 @@ pub async fn verified_user(
 }
 
 /// Insert an unverified email/password user.
-pub async fn unverified_user(
-    db: &sea_orm::DatabaseConnection,
-    email: &str,
-    password: &str,
-) -> user::Model {
+pub async fn unverified_user(db: &DatabaseConnection, email: &str, password: &str) -> user::Model {
     user::ActiveModel {
         email: Set(email.to_string()),
         password_hash: Set(Some(hash_password(password).expect("hash password"))),
@@ -370,13 +375,13 @@ pub fn bearer(t: &TestUtils, user: &user::Model) -> String {
 }
 
 impl TestUtils {
-    /// Get a reference to the underlying `axum_test::TestServer`.
-    pub fn server(&self) -> &axum_test::TestServer {
+    /// Get a reference to the underlying `TestServer`.
+    pub fn server(&self) -> &TestServer {
         &self.server
     }
 
     /// Get sent emails from the mock mailer.
-    pub fn sent_emails(&self) -> Vec<crate::mailer::MockEmailRecord> {
+    pub fn sent_emails(&self) -> Vec<MockEmailRecord> {
         self.mailer
             .records()
             .expect("Mock mailer should be used in tests")
@@ -388,14 +393,14 @@ impl TestUtils {
     }
 
     /// Get all scheduled jobs from the mock job queue.
-    pub fn enqueued_jobs(&self) -> Vec<crate::job_queue::EnqueuedJob> {
+    pub fn enqueued_jobs(&self) -> Vec<EnqueuedJob> {
         self.job_queue
             .enqueued_jobs()
             .expect("Mock job queue should be used in tests")
     }
 
     /// Get scheduled jobs of a specific type from the mock job queue.
-    pub fn enqueued_jobs_of_type(&self, job_type: &str) -> Vec<crate::job_queue::EnqueuedJob> {
+    pub fn enqueued_jobs_of_type(&self, job_type: &str) -> Vec<EnqueuedJob> {
         self.job_queue
             .enqueued_jobs_of_type(job_type)
             .expect("Mock job queue should be used in tests")
@@ -414,23 +419,21 @@ impl TestUtils {
     /// configuration does not affect the server.
     pub fn app(&self) -> App {
         App {
-            shutdown: crate::shutdown::Shutdown::never(),
+            shutdown: Shutdown::never(),
             config: self.config.clone(),
             environment: self.environment,
             db: self.db.clone(),
             mailer: self.mailer.clone(),
             job_queue: self.job_queue.clone(),
-            sync_registry: std::sync::Arc::new(crate::sync::registry::SyncRegistry::new()),
+            sync_registry: Arc::new(SyncRegistry::new()),
             rate_limit_state: RateLimitState::new(self.config.rate_limiting.clone()),
             websocket_connections: Connections::new(),
-            storage: crate::storage::FileStorage::mock(),
-            prometheus_handle: crate::metrics::setup_metrics(),
-            metrics_collectors: std::sync::Arc::new(
-                crate::metrics::collector::CollectorRegistry::default(),
-            ),
+            storage: FileStorage::mock(),
+            prometheus_handle: setup_metrics(),
+            metrics_collectors: Arc::new(CollectorRegistry::default()),
             job_failure_handler: None,
             user_data_deleter: None,
-            error_reporter: crate::error_reporting::reporter::ErrorReporter::disabled(),
+            error_reporter: ErrorReporter::disabled(),
             skip_default_cors: false,
             websocket_request_handler: None,
             web_app: None,
@@ -438,12 +441,9 @@ impl TestUtils {
     }
 
     /// Execute a job directly in tests.
-    pub async fn execute_job<J: crate::jobs::Job>(
-        &self,
-        args: J::Arguments,
-    ) -> Result<(), crate::jobs::JobError>
+    pub async fn execute_job<J: Job>(&self, args: J::Arguments) -> Result<(), JobError>
     where
-        J::Arguments: serde::Serialize + serde::de::DeserializeOwned,
+        J::Arguments: Serialize + DeserializeOwned,
     {
         let app = self.app();
 
@@ -453,8 +453,6 @@ impl TestUtils {
 
 impl Drop for TestUtils {
     fn drop(&mut self) {
-        use tokio::runtime::Handle;
-
         let db = self.db.clone();
         if let Ok(handle) = Handle::try_current() {
             handle.spawn(async move {

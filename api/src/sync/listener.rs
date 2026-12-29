@@ -262,7 +262,6 @@ async fn drain_queue(
 
 #[cfg(test)]
 mod tests {
-    use axum::Router;
     use chrono::{DateTime, TimeDelta, Utc};
     use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, PaginatorTrait, Select, Set};
     use serde_json::{from_str, json, Value};
@@ -270,8 +269,6 @@ mod tests {
     use uuid::Uuid;
 
     use super::{drain_queue, prune_expired_queue_rows, SyncCursor};
-    use crate::app::App;
-    use crate::database::migrations::Migrator;
     use crate::database::models::sync_push_queue::{ActiveModel, Entity as SyncPushQueue};
     use crate::database::models::user;
     use crate::policy::Policy;
@@ -279,7 +276,7 @@ mod tests {
     use crate::sync::from_user::FromUser;
     use crate::sync::registry::SyncRegistry;
     use crate::sync::syncable::Syncable;
-    use crate::tests::{no_fixtures, setup_test, test_boot, verified_user, TestUtils};
+    use crate::test_support::{setup_internal_test, verified_user, InternalTestUtils};
     use crate::websocket::connections::Connections;
 
     /// A synced record that exists only as queue snapshots; no table is needed
@@ -339,10 +336,6 @@ mod tests {
         }
     }
 
-    fn empty_router(_app: App) -> Router {
-        Router::new()
-    }
-
     async fn queue_note(db: &DatabaseConnection, owner: Uuid, sync_seq: i64) {
         queue_note_at(db, owner, sync_seq, Utc::now()).await;
     }
@@ -379,7 +372,7 @@ mod tests {
     }
 
     struct Listening {
-        test: TestUtils,
+        test: InternalTestUtils,
         registry: SyncRegistry,
         owner: user::Model,
         owner_receiver: Receiver<String>,
@@ -388,7 +381,7 @@ mod tests {
     }
 
     async fn listening() -> Listening {
-        let test = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+        let test = setup_internal_test().await;
         let owner = verified_user(&test.db, "owner@example.com", "password123").await;
         let stranger = verified_user(&test.db, "stranger@example.com", "password123").await;
         let (owner_sender, owner_receiver) = channel(64);

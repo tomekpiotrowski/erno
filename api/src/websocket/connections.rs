@@ -531,21 +531,14 @@ fn share_revoked_message(share_id: Uuid) -> String {
 mod application_tests {
     use std::sync::Arc;
 
-    use axum::Router;
     use serde_json::{from_str, json, to_value, Value};
     use tokio::sync::mpsc::{channel, Receiver};
 
     use super::{ApplicationRequestHandler, ConnectionId, Connections};
-    use crate::app::App;
-    use crate::database::migrations::Migrator;
     use crate::database::models::user;
     use crate::share::principal::Principal;
-    use crate::tests::{no_fixtures, setup_test, test_boot, verified_user, TestUtils};
+    use crate::test_support::{setup_internal_test, verified_user, InternalTestUtils};
     use crate::websocket::message::{Message, Request, Response};
-
-    fn empty_router(_app: App) -> Router {
-        Router::new()
-    }
 
     /// Echoes the request back with the asking user's e-mail, or refuses.
     fn echo() -> ApplicationRequestHandler {
@@ -562,7 +555,7 @@ mod application_tests {
 
     struct Connected {
         // Holds the test transaction open.
-        _test: TestUtils,
+        _test: InternalTestUtils,
         connections: Connections,
         user: user::Model,
         connection: ConnectionId,
@@ -570,7 +563,7 @@ mod application_tests {
     }
 
     async fn connected() -> Connected {
-        let test = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+        let test = setup_internal_test().await;
         let user = verified_user(&test.db, "asker@example.com", "password123").await;
         let connections = test.websocket_connections.clone();
         let (sender, receiver) = channel(64);

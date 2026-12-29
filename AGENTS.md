@@ -11,10 +11,11 @@ Rust/Axum SaaS infrastructure: auth, jobs, billing, sync, storage.
 | `cli/` | `erno` CLI |
 | `docs/` | Astro docs (`cd docs && bun run dev`) |
 | `error-reporting-types/` | The error-reporting contract this repo and the collector share |
+| `test-utils/` | Test harness, factories, per-process test databases, and assertions (`erno-test-utils`) |
 
 ## Build
 
-`api/`, `cli/` and `error-reporting-types/` share one cargo workspace. `app/` and `docs/` are Bun projects.
+`api/`, `cli/`, `error-reporting-types/` and `test-utils/` share one cargo workspace. `app/` and `docs/` are Bun projects.
 
 Use Bun 1.4.0 for JavaScript dependencies and scripts. Use `bun run test` for
 the existing test runners and `bun install --frozen-lockfile` in automated builds.

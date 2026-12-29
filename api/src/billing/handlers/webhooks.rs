@@ -557,14 +557,8 @@ fn timestamp_to_datetime(ts: stripe::Timestamp) -> DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::migrations::Migrator;
-    use crate::tests::{no_fixtures, setup_test, test_boot, verified_user};
-    use axum::Router;
+    use crate::test_support::{setup_internal_test, verified_user};
     use chrono::TimeDelta;
-
-    fn empty_router(_app: App) -> Router {
-        Router::new()
-    }
 
     async fn insert_canceled_sub(
         db: &sea_orm::DatabaseConnection,
@@ -592,7 +586,7 @@ mod tests {
 
     #[tokio::test]
     async fn payment_succeeded_after_cancellation_does_not_restore_access() {
-        let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+        let t = setup_internal_test().await;
         let u = verified_user(&t.db, "canceled@example.com", "password123").await;
         let sub = insert_canceled_sub(&t.db, u.id, "sub_canceled_1").await;
 
@@ -622,7 +616,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscription_updated_active_after_cancellation_does_not_restore_access() {
-        let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+        let t = setup_internal_test().await;
         let u = verified_user(&t.db, "canceled2@example.com", "password123").await;
         let sub = insert_canceled_sub(&t.db, u.id, "sub_canceled_2").await;
 
@@ -656,7 +650,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_subscription_returns_err_so_stripe_retries() {
-        let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+        let t = setup_internal_test().await;
         let stripe_sub = stripe::Subscription {
             id: "sub_missing_1".parse().unwrap(),
             status: stripe::SubscriptionStatus::Active,
@@ -670,7 +664,7 @@ mod tests {
 
     #[tokio::test]
     async fn retried_incomplete_event_does_not_downgrade_active_subscription() {
-        let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+        let t = setup_internal_test().await;
         let u = verified_user(&t.db, "active_sub@example.com", "password123").await;
         let now = Utc::now();
         let sub = stripe_subscription::ActiveModel {
@@ -727,7 +721,7 @@ mod tests {
 
     #[tokio::test]
     async fn paused_and_unpaid_subscriptions_recover_when_paid_or_resumed() {
-        let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+        let t = setup_internal_test().await;
         let u = verified_user(&t.db, "paused@example.com", "password123").await;
         let now = Utc::now();
         let sub = stripe_subscription::ActiveModel {
@@ -805,7 +799,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_payment_failed_from_earlier_period_does_not_revoke_active_access() {
-        let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+        let t = setup_internal_test().await;
         let u = verified_user(&t.db, "stale_fail@example.com", "password123").await;
         let now = Utc::now();
         let sub = stripe_subscription::ActiveModel {
@@ -860,7 +854,7 @@ mod tests {
 
     #[tokio::test]
     async fn unpaid_checkout_fallback_does_not_grant_active_access() {
-        let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+        let t = setup_internal_test().await;
         let u = verified_user(&t.db, "unpaid_co@example.com", "password123").await;
 
         let session = stripe::CheckoutSession {
@@ -894,7 +888,7 @@ mod tests {
 
     #[tokio::test]
     async fn payment_failed_returns_err_and_keeps_active_access_if_stripe_verify_fails() {
-        let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+        let t = setup_internal_test().await;
         let u = verified_user(&t.db, "verify_fail@example.com", "password123").await;
         let now = Utc::now();
         let sub = stripe_subscription::ActiveModel {
@@ -963,7 +957,7 @@ mod tests {
 
     #[tokio::test]
     async fn payment_failed_marks_active_subscription_past_due_and_clears_cache() {
-        let t = setup_test::<Migrator, _>(test_boot(empty_router), no_fixtures).await;
+        let t = setup_internal_test().await;
         let u = verified_user(&t.db, "pay_fail@example.com", "password123").await;
         let now = Utc::now();
         let sub = stripe_subscription::ActiveModel {

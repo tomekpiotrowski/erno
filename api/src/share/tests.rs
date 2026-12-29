@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::{
     app::App,
     auth::jwt::generate_token,
-    database::{migrations::Migrator, models::user},
+    database::models::user,
     password::hash_password,
     policy::Policy,
     share::extractor::SHARE_TOKEN_HEADER,
@@ -21,7 +21,7 @@ use crate::{
     sync::delta::sync_delta_shared,
     sync::registry::SyncRegistry,
     sync::syncable::Syncable,
-    tests::setup_test::{setup_test, test_boot, TestUtils},
+    test_support::{setup_internal_test_with_boot, test_boot, InternalTestUtils},
     token::hash_token,
 };
 
@@ -196,20 +196,9 @@ fn test_router(app: App) -> Router {
         .nest("/shares", share_router(app))
 }
 
-fn no_fixtures(
-    db: &sea_orm::DatabaseConnection,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-    Box::pin(async move {
-        let _ = db;
-    })
-}
-
-async fn setup() -> TestUtils {
-    let t = setup_test::<Migrator, _>(
-        test_boot(test_router).with_sync_registry(registry()),
-        no_fixtures,
-    )
-    .await;
+async fn setup() -> InternalTestUtils {
+    let t =
+        setup_internal_test_with_boot(test_boot(test_router).with_sync_registry(registry())).await;
     t.db.execute_unprepared(
         "CREATE TABLE share_test_notes (
             id UUID PRIMARY KEY,
@@ -317,7 +306,7 @@ async fn create_grant_row(
     .unwrap()
 }
 
-fn bearer(t: &TestUtils, user: &user::Model) -> String {
+fn bearer(t: &InternalTestUtils, user: &user::Model) -> String {
     format!(
         "Bearer {}",
         generate_token(&t.config, user.id, user.token_version).unwrap()
