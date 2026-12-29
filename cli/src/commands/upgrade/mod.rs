@@ -197,12 +197,21 @@ fn execute_step(root: &Path, step: &plan::UpgradeStep) -> bool {
                     return false;
                 };
                 let tag = crate::version::erno_tag();
-                if fs::write(&cargo, plan::rewrite_erno_to_git_tag(&src, &tag)).is_err() {
+                let rewritten = plan::rewrite_erno_to_git_tag(&src, &tag);
+                if !plan::all_erno_deps_pinned(&rewritten, &tag) {
+                    ui::warn(format!(
+                        "an erno entry in api/Cargo.toml is not on one line — set its tag to {tag} yourself"
+                    ));
+                    return false;
+                }
+                if fs::write(&cargo, rewritten).is_err() {
                     return false;
                 }
                 let dir = root.join("api");
                 let mut cmd = Command::new("cargo");
-                cmd.args(["update", "-p", "erno"]).current_dir(&dir);
+                // Not `-p erno`: that name is ambiguous while the lock file still
+                // holds two versions.
+                cmd.args(["update", "--workspace"]).current_dir(&dir);
                 apply_ci(&mut cmd);
                 run_prefixed(&mut cmd, "api")
             }

@@ -5,7 +5,7 @@
 //! missing from the mock inbox. `erno test` gives the API its own database for
 //! the run instead.
 //!
-//! This mirrors `erno::tests::test_database`, which does the same for every
+//! This mirrors `erno_test_utils::test_database`, which does the same for every
 //! `cargo test` program: names are `<test database>_run_<process id>`, and the
 //! comment `erno test run: host=<machine> pid=<process id>` marks a database as
 //! one Erno may drop once that process is gone. Both sides must keep the
@@ -102,8 +102,8 @@ fn quote_literal(text: &str) -> String {
 /// process-id namespace.
 ///
 /// A container sharing the host's name (`--network host`) has process ids of
-/// its own, so its labels must not be judged by the host's processes. The api
-/// crate's `erno::tests::test_database::host_name` writes the same.
+/// its own, so its labels must not be judged by the host's processes. The
+/// `erno_test_utils::test_database::host_name` function writes the same.
 #[must_use]
 pub fn host_name() -> String {
     let name = machine_name();
@@ -365,7 +365,7 @@ mod tests {
     lets_expect! {
         expect(run_label(host, pid)) {
             when(host = "laptop", pid = 4242) as a_machine_and_process {
-                // The api crate's `erno::tests::test_database` writes exactly this.
+                // `erno_test_utils::test_database` writes exactly this.
                 to equal("erno test run: host=laptop pid=4242".to_string())
             }
         }

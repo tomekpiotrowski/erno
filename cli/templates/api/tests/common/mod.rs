@@ -1,6 +1,6 @@
 //! Shared request-spec helpers. See the Erno Testing guide.
 
-pub use erno::tests::{no_fixtures, setup_test, TestUtils};
+pub use erno_test_utils::{no_fixtures, setup_test, TestUtils};
 
 use {{crate_name}}::boot_config;
 use {{crate_name}}::Migrator;

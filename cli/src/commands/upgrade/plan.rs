@@ -4,6 +4,13 @@
 //! raising [`TARGET_ANGULAR_MAJOR`] is how the next Erno release moves.
 
 use serde_json::Value as Json;
+use toml::{Table, Value};
+
+use crate::version::{erno_angular_tarball_url, erno_tag, ERNO_GIT};
+
+/// Crates an application takes from the Erno repository, always at one tag.
+const ERNO_CRATES: [&str; 2] = ["erno", "erno-test-utils"];
+const DEPENDENCY_SECTIONS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 
 /// Angular major this CLI scaffolds and upgrades toward.
 pub const TARGET_ANGULAR_MAJOR: u32 = 22;
@@ -153,7 +160,7 @@ fn scan_app(pkg_json: &str) -> Vec<UpgradeStep> {
     };
     if let Some(from) = dep_raw(&pkg, "erno-angular") {
         let local = from.starts_with("file:") || from.starts_with('/') || from.starts_with('.');
-        let target = crate::version::erno_angular_tarball_url();
+        let target = erno_angular_tarball_url();
         if !local && (angular_behind || ionic_behind || from != target) {
             steps.push(UpgradeStep {
                 label: "app erno-angular".into(),
@@ -168,26 +175,41 @@ fn scan_app(pkg_json: &str) -> Vec<UpgradeStep> {
 }
 
 fn scan_api(cargo_toml: &str) -> Option<UpgradeStep> {
-    let spec = parse_erno_dep(cargo_toml)?;
-    let target_tag = crate::version::erno_tag();
+    let target_tag = erno_tag();
+    // One entry can lag behind the others, so report the first that needs work.
+    let spec = parse_erno_deps(cargo_toml)
+        .into_iter()
+        .find(|spec| !is_pinned_to(spec, &target_tag))?;
+    let uses_removed_feature = cargo_toml.contains("\"test-utils\"");
+    let move_helpers = if uses_removed_feature {
+        "; the test helpers moved, so import them from `erno_test_utils` instead of `erno::tests`"
+    } else {
+        ""
+    };
+    let replace_entry = if uses_removed_feature {
+        ", and replace the `test-utils` feature with `erno-test-utils = { path = \"<checkout>/test-utils\" }`"
+    } else {
+        ""
+    };
     match spec {
         CrateSpec::Path(p) => Some(UpgradeStep {
             label: "api erno".into(),
             current: format!("path = {p}"),
             target: "this checkout".into(),
-            how: "path dependency — upgrade the erno checkout yourself".into(),
+            how: format!(
+                "path dependency — upgrade the erno checkout yourself{replace_entry}{move_helpers}"
+            ),
             kind: StepKind::ErnoCrate {
                 spec: CrateSpec::Path(p),
             },
         }),
-        CrateSpec::Git { tag } if tag.as_deref() == Some(target_tag.as_str()) => None,
         CrateSpec::Git { tag } => {
             let current = tag.clone().unwrap_or_else(|| "git (unpinned)".into());
             Some(UpgradeStep {
                 label: "api erno".into(),
                 current,
                 target: target_tag.clone(),
-                how: format!("pin git tag {target_tag}"),
+                how: format!("pin git tag {target_tag}{move_helpers}"),
                 kind: StepKind::ErnoCrate {
                     spec: CrateSpec::Git { tag },
                 },
@@ -197,7 +219,7 @@ fn scan_api(cargo_toml: &str) -> Option<UpgradeStep> {
             label: "api erno".into(),
             current: v.clone(),
             target: target_tag.clone(),
-            how: format!("switch to git tag {target_tag}"),
+            how: format!("switch to git tag {target_tag}{move_helpers}"),
             kind: StepKind::ErnoCrate {
                 spec: CrateSpec::Version(v),
             },
@@ -272,68 +294,91 @@ pub fn parse_major(spec: &str) -> Option<u32> {
     major.parse().ok()
 }
 
-fn quoted_after(table: &str, key: &str) -> Option<String> {
-    let rest = table.split(key).nth(1)?;
-    let rest = rest.trim_start_matches([' ', '=', '"', '\''].as_slice());
-    let value: String = rest
-        .chars()
-        .take_while(|c| *c != '"' && *c != '\'')
-        .collect();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value)
-    }
-}
-
-/// Rewrite every `erno = { git = … }` (and `erno = "…"` / `{ version = "…" }`)
-/// line to pin `git` + `tag`, preserving `features` when present.
+/// Pin every `erno` and `erno-test-utils` git or version dependency to `tag`.
+///
+/// Both crates come from one repository and must match. Other keys, such as
+/// `default-features` and `features`, are kept.
+///
+/// Up to v0.8.0 the test helpers were a `test-utils` feature of `erno`. A
+/// `[dev-dependencies]` entry using it becomes `erno-test-utils`, and stays as a
+/// second `erno` entry only when it also turns on other features.
 pub fn rewrite_erno_to_git_tag(cargo_toml: &str, tag: &str) -> String {
-    let git = crate::version::ERNO_GIT;
-    let mut out = String::new();
-    for (i, line) in cargo_toml.lines().enumerate() {
-        if i > 0 {
-            out.push('\n');
+    let mut in_dev_dependencies = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in cargo_toml.lines() {
+        if line.trim_start().starts_with('[') {
+            in_dev_dependencies = line.trim() == "[dev-dependencies]";
         }
-        out.push_str(&rewrite_erno_line(line, git, tag));
+        lines.extend(rewrite_erno_line(line, tag, in_dev_dependencies));
     }
+    let mut out = lines.join("\n");
     if cargo_toml.ends_with('\n') {
         out.push('\n');
     }
     out
 }
 
-fn rewrite_erno_line(line: &str, git: &str, tag: &str) -> String {
-    let trimmed = line.trim_start();
-    let Some(rest) = trimmed.strip_prefix("erno") else {
-        return line.to_string();
-    };
-    let rest = rest.trim_start().trim_start_matches('=').trim();
-    if rest.starts_with('{') {
-        if rest.contains("path") {
-            return line.to_string();
-        }
-        let features = quoted_list_after(rest, "features");
-        let indent = &line[..line.len() - trimmed.len()];
-        return match features {
-            Some(f) => {
-                format!(r#"{indent}erno = {{ git = "{git}", tag = "{tag}", features = [{f}] }}"#)
-            }
-            None => format!(r#"{indent}erno = {{ git = "{git}", tag = "{tag}" }}"#),
-        };
+/// Parse a one-line dependency on one of Erno's crates into its name and keys.
+///
+/// A plain `erno = "1.2"` reads as `{ version = "1.2" }`. Anything else,
+/// including a table spread over several lines, is `None`.
+fn parse_erno_line(line: &str) -> Option<(&'static str, Table)> {
+    let name = line.split('=').next()?.trim();
+    let name = ERNO_CRATES.into_iter().find(|known| *known == name)?;
+    match line.parse::<Table>().ok()?.remove(name)? {
+        Value::Table(keys) => Some((name, keys)),
+        Value::String(version) => Some((
+            name,
+            Table::from_iter([("version".to_string(), Value::String(version))]),
+        )),
+        _ => None,
     }
-    if rest.starts_with('"') {
-        let indent = &line[..line.len() - trimmed.len()];
-        return format!(r#"{indent}erno = {{ git = "{git}", tag = "{tag}" }}"#);
-    }
-    line.to_string()
 }
 
-fn quoted_list_after(table: &str, key: &str) -> Option<String> {
-    let rest = table.split(key).nth(1)?;
-    let start = rest.find('[')?;
-    let end = rest[start + 1..].find(']')?;
-    Some(rest[start + 1..start + 1 + end].trim().to_string())
+fn rewrite_erno_line(line: &str, tag: &str, in_dev_dependencies: bool) -> Vec<String> {
+    let Some((name, mut keys)) = parse_erno_line(line) else {
+        return vec![line.to_string()];
+    };
+    if keys.contains_key("path") {
+        return vec![line.to_string()];
+    }
+    let indent = &line[..line.len() - line.trim_start().len()];
+    for replaced in ["git", "tag", "version", "branch", "rev"] {
+        keys.remove(replaced);
+    }
+
+    let mut had_test_utils = false;
+    let mut features_left = false;
+    if let Some(Value::Array(features)) = keys.get_mut("features") {
+        let before = features.len();
+        features.retain(|feature| feature.as_str() != Some("test-utils"));
+        had_test_utils = features.len() < before;
+        features_left = !features.is_empty();
+    }
+    if had_test_utils && !features_left {
+        keys.remove("features");
+    }
+
+    let mut lines = Vec::new();
+    if !(had_test_utils && in_dev_dependencies) || features_left {
+        lines.push(format!("{indent}{}", render_git_dep(name, tag, &keys)));
+    }
+    if had_test_utils && in_dev_dependencies {
+        lines.push(format!(
+            "{indent}{}",
+            render_git_dep("erno-test-utils", tag, &Table::new())
+        ));
+    }
+    lines
+}
+
+fn render_git_dep(name: &str, tag: &str, keys: &Table) -> String {
+    let git = ERNO_GIT;
+    let extra: String = keys
+        .iter()
+        .map(|(key, value)| format!(", {key} = {value}"))
+        .collect();
+    format!(r#"{name} = {{ git = "{git}", tag = "{tag}"{extra} }}"#)
 }
 
 pub fn parse_node(raw: Option<&str>) -> Option<(u32, u32, u32)> {
@@ -354,57 +399,52 @@ pub fn parse_node(raw: Option<&str>) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-/// Very small Cargo.toml scrape: the `erno = …` dependency line / table.
-fn parse_erno_dep(cargo_toml: &str) -> Option<CrateSpec> {
-    // Inline: erno = { git = "…" } / { path = "…" } / "1.2.3"
-    for line in cargo_toml.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("erno") {
-            let rest = rest.trim_start().trim_start_matches('=').trim();
-            if rest.starts_with('{') {
-                if rest.contains("path") {
-                    let path = rest
-                        .split("path")
-                        .nth(1)?
-                        .trim_start_matches([' ', '=', '"', '\''].as_slice());
-                    let path: String = path
-                        .chars()
-                        .take_while(|c| *c != '"' && *c != '\'')
-                        .collect();
-                    return Some(CrateSpec::Path(path));
-                }
-                if rest.contains("git") {
-                    return Some(CrateSpec::Git {
-                        tag: quoted_after(rest, "tag"),
-                    });
-                }
-                if rest.contains("version") {
-                    let v = rest
-                        .split("version")
-                        .nth(1)?
-                        .trim_start_matches([' ', '=', '"', '\''].as_slice());
-                    let v: String = v.chars().take_while(|c| *c != '"' && *c != '\'').collect();
-                    return Some(CrateSpec::Version(v));
-                }
-            } else if rest.starts_with('"') {
-                let v: String = rest
-                    .trim_start_matches('"')
-                    .chars()
-                    .take_while(|c| *c != '"')
-                    .collect();
-                return Some(CrateSpec::Version(v));
+/// Every dependency on one of Erno's crates, however it is written.
+fn parse_erno_deps(cargo_toml: &str) -> Vec<CrateSpec> {
+    let Ok(manifest) = cargo_toml.parse::<Table>() else {
+        return Vec::new();
+    };
+    DEPENDENCY_SECTIONS
+        .into_iter()
+        .filter_map(|section| manifest.get(section)?.as_table())
+        .flat_map(|section| ERNO_CRATES.into_iter().filter_map(|name| section.get(name)))
+        .filter_map(|dependency| {
+            let text = |key: &str| Some(dependency.get(key)?.as_str()?.to_string());
+            if let Some(path) = text("path") {
+                Some(CrateSpec::Path(path))
+            } else if dependency.get("git").is_some() {
+                Some(CrateSpec::Git { tag: text("tag") })
+            } else {
+                text("version")
+                    .or_else(|| dependency.as_str().map(str::to_string))
+                    .map(CrateSpec::Version)
             }
-        }
-    }
-    None
+        })
+        .collect()
+}
+
+fn is_pinned_to(spec: &CrateSpec, tag: &str) -> bool {
+    matches!(spec, CrateSpec::Git { tag: Some(pinned) } if pinned == tag)
+}
+
+/// Whether every Erno crate is at `tag` or in a local checkout.
+///
+/// False after [`rewrite_erno_to_git_tag`] means the manifest has an entry it
+/// cannot rewrite, such as one spread over several lines.
+pub fn all_erno_deps_pinned(cargo_toml: &str, tag: &str) -> bool {
+    parse_erno_deps(cargo_toml)
+        .iter()
+        .all(|spec| is_pinned_to(spec, tag) || matches!(spec, CrateSpec::Path(_)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::version::erno_git_dep;
+    use lets_expect::lets_expect;
 
     fn tarball() -> String {
-        crate::version::erno_angular_tarball_url()
+        erno_angular_tarball_url()
     }
 
     fn app_20() -> String {
@@ -442,7 +482,7 @@ erno = { git = "https://github.com/tomekpiotrowski/erno" }
 [dependencies]
 erno = {{ git = "https://github.com/tomekpiotrowski/erno", tag = "{}" }}
 "#,
-            crate::version::erno_tag()
+            erno_tag()
         )
     }
 
@@ -595,43 +635,106 @@ erno = { path = "/home/me/erno/api" }
         s.api_cargo = Some(API_GIT.into());
         let plan = plan_upgrade(&s);
         assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].target, crate::version::erno_tag());
+        assert_eq!(plan.steps[0].target, erno_tag());
         assert!(plan.steps[0].how.contains("pin git tag"));
     }
 
-    #[test]
-    fn parse_erno_dep_reads_tag() {
-        let spec = parse_erno_dep(
-            r#"erno = { git = "https://github.com/tomekpiotrowski/erno", tag = "v0.1.0" }"#,
-        );
-        match spec {
-            Some(CrateSpec::Git { tag }) => assert_eq!(tag.as_deref(), Some("v0.1.0")),
-            other => panic!("{other:?}"),
+    /// Shorthand for a dependency line in the form the rewriter prints.
+    fn pinned(name: &str, extra: &str) -> String {
+        let git = ERNO_GIT;
+        format!(r#"{name} = {{ git = "{git}", tag = "v9.9.9"{extra} }}"#)
+    }
+
+    /// `OLD` stands for the start of a v0.8.0 git dependency.
+    fn old_manifest(text: &str) -> String {
+        let old = r#"{ git = "https://github.com/tomekpiotrowski/erno", tag = "v0.8.0""#;
+        text.replace("OLD", old)
+    }
+
+    fn current(name: &str) -> String {
+        format!("{name} = {}", erno_git_dep())
+    }
+
+    /// Planned step for an `api/Cargo.toml`: its current version, and whether it
+    /// tells the reader to change their test imports.
+    fn api_step(cargo_toml: String) -> Option<(String, bool)> {
+        let mut s = snap();
+        s.api_cargo = Some(cargo_toml);
+        let step = plan_upgrade(&s).steps.pop()?;
+        Some((step.current, step.how.contains("erno_test_utils")))
+    }
+
+    lets_expect! {
+        expect(rewrite_erno_to_git_tag(source, "v9.9.9")) {
+            let source = &source_text;
+
+            when(source_text = old_manifest("[dependencies]\nerno = OLD }\n")) as an_older_tag {
+                to equal(format!("[dependencies]\n{}\n", pinned("erno", "")))
+            }
+            when(source_text = "erno = \"0.8\"".to_string()) as a_plain_version {
+                to equal(pinned("erno", ""))
+            }
+            when(source_text = old_manifest("  erno = OLD }")) as an_indented_line {
+                to equal(format!("  {}", pinned("erno", "")))
+            }
+            when(source_text = old_manifest("erno = OLD, default-features = false, features = [\"s3\"] }")) as other_keys {
+                to equal(pinned("erno", ", default-features = false, features = [\"s3\"]"))
+            }
+            when(source_text = old_manifest("[dev-dependencies]\nerno-test-utils = OLD }")) as the_test_helper_crate {
+                to equal(format!("[dev-dependencies]\n{}", pinned("erno-test-utils", "")))
+            }
+            when(source_text = old_manifest("[dev-dependencies]\nerno = OLD, default-features = false, features = [\"test-utils\"] }\ntoml = \"0.9\"\n")) as the_removed_feature {
+                to equal(format!("[dev-dependencies]\n{}\ntoml = \"0.9\"\n", pinned("erno-test-utils", "")))
+            }
+            when(source_text = old_manifest("[dev-dependencies]\nerno = OLD, features = [\"test-utils\", \"s3\"] }")) as the_removed_feature_beside_another {
+                to equal(format!(
+                    "[dev-dependencies]\n{}\n{}",
+                    pinned("erno", ", features = [\"s3\"]"),
+                    pinned("erno-test-utils", "")
+                ))
+            }
+            when(source_text = old_manifest("[dependencies]\nerno = OLD, features = [\"test-utils\"] }")) as the_removed_feature_outside_dev_dependencies {
+                to equal(format!("[dependencies]\n{}", pinned("erno", "")))
+            }
+            when(source_text = "erno = { path = \"/home/me/erno/api\" }".to_string()) as a_path {
+                to equal(source_text.clone())
+            }
+            when(source_text = "ernout = \"1\"\nerno-other = \"1\"\n# erno = \"1\"\n".to_string()) as unrelated_lines {
+                to equal(source_text.clone())
+            }
+            when(source_text = String::new()) as an_empty_file {
+                to equal(String::new())
+            }
         }
-    }
 
-    #[test]
-    fn rewrite_pins_git_tag_and_keeps_features() {
-        let tag = crate::version::erno_tag();
-        let out = rewrite_erno_to_git_tag(
-            r#"
-[dependencies]
-erno = { git = "https://github.com/tomekpiotrowski/erno" }
+        expect(all_erno_deps_pinned(cargo_toml, "v9.9.9")) {
+            when(cargo_toml = "[dependencies]\nerno = { git = \"x\", tag = \"v9.9.9\" }") as the_right_tag { to be_true }
+            when(cargo_toml = "[dependencies]\nerno = { path = \"/e/api\" }") as a_local_checkout { to be_true }
+            when(cargo_toml = "[dependencies]\nserde = \"1\"") as no_erno_dependency { to be_true }
+            when(cargo_toml = "[dependencies]\nerno = { git = \"x\" }") as no_tag { to be_false }
+            when(cargo_toml = "[dependencies]\nerno = { git = \"x\", tag = \"v0.7.0\", features = [\n\"s3\",\n] }") as an_old_tag_over_several_lines { to be_false }
+        }
 
-[dev-dependencies]
-erno = { git = "https://github.com/tomekpiotrowski/erno", features = ["test-utils"] }
-"#,
-            &tag,
-        );
-        assert!(out.contains(&format!("tag = \"{tag}\"")), "{out}");
-        assert!(out.contains("features = [\"test-utils\"]"), "{out}");
-        assert_eq!(out.matches("tag =").count(), 2);
-    }
-
-    #[test]
-    fn rewrite_leaves_path_deps_alone() {
-        let src = r#"erno = { path = "/home/me/erno/api" }"#;
-        assert_eq!(rewrite_erno_to_git_tag(src, "v9.9.9"), src);
+        expect(api_step(cargo_toml)) {
+            when(cargo_toml = format!("[dependencies]\n{}\n[dev-dependencies]\n{}", current("erno"), current("erno-test-utils"))) as both_crates_current {
+                to be_none
+            }
+            when(cargo_toml = format!("[dependencies]\n{}\nerno-test-utils = {{ git = \"x\", tag = \"v0.1.0\" }}", current("erno"))) as test_helpers_behind {
+                to equal(Some(("v0.1.0".to_string(), false)))
+            }
+            when(cargo_toml = "[dev-dependencies]\nerno = { git = \"x\", tag = \"v0.7.0\", features = [\"test-utils\"] }".to_string()) as the_removed_feature {
+                to equal(Some(("v0.7.0".to_string(), true)))
+            }
+            when(cargo_toml = "[dev-dependencies]\nerno = { path = \"/e/api\", features = [\"test-utils\"] }".to_string()) as the_removed_feature_in_a_local_checkout {
+                to equal(Some(("path = /e/api".to_string(), true)))
+            }
+            when(cargo_toml = "[dependencies.erno]\ngit = \"x\"\ntag = \"v0.1.0\"".to_string()) as an_entry_in_its_own_table {
+                to equal(Some(("v0.1.0".to_string(), false)))
+            }
+            when(cargo_toml = "[dependencies]\nserde = \"1\"".to_string()) as no_erno_dependency {
+                to be_none
+            }
+        }
     }
 
     #[test]

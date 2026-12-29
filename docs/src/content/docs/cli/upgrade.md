@@ -22,7 +22,7 @@ Walk up from the current directory until `erno.toml` or `api/Cargo.toml` is foun
 | `app` Angular | `app/package.json` `@angular/core` | `ng update` **one major at a time** |
 | `app` Ionic | `app/package.json` `@ionic/angular` | `bun x @ionic/migrate` |
 | `app` erno-angular | `app/package.json` | rewrite to this CLI's GitHub Release tarball URL, then `bun install` |
-| `api` erno crate | `api/Cargo.toml` | rewrite the git `tag` to this CLI's version, then `cargo update -p erno`. Path deps are reported, not rewritten |
+| `api` erno crate | `api/Cargo.toml` | rewrite the git `tag` of `erno` and `erno-test-utils` to this CLI's version, then `cargo update --workspace`. Path deps are reported, not rewritten |
 
 Absent trees are omitted.
 
@@ -32,7 +32,7 @@ Absent trees are omitted.
 
 1. Refuse if Node is too old, git is missing, the directory is not a repo, or the worktree is dirty (unless `--force`). Missing git is reported as such, not as a dirty tree.
 2. App Angular majors, then Ionic, then erno-angular.
-3. Pin `erno` to this CLI's git tag and `cargo update -p erno`. If the crate moved, run `cargo run -- db migrate up` in `api/` afterwards — the command reminds you; it does not migrate.
+3. Pin `erno` and `erno-test-utils` to this CLI's git tag and `cargo update --workspace`. A `[dev-dependencies]` entry that still uses the `test-utils` feature, removed in v0.9.0, becomes `erno-test-utils`; change `erno::tests` and `erno::api::assertions` in your tests to `erno_test_utils` and `erno_test_utils::assertions` yourself. If the crate moved, run `cargo run -- db migrate up` in `api/` afterwards — the command reminds you; it does not migrate.
 
 Children run with `CI=true` so they cannot prompt. After the CLI has accepted the tree, `ng update` gets `--allow-dirty` and `@ionic/migrate` gets `--force`, because each earlier step in the same run writes files. Git remains the undo; the command does not commit.
 

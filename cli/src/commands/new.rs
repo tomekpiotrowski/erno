@@ -7,6 +7,7 @@ use rand::Rng;
 
 use crate::global_config::GlobalConfig;
 use crate::ui;
+use crate::version::{erno_angular_tarball_url, erno_git_dep};
 
 // ── Embedded templates ────────────────────────────────────────────────────────
 
@@ -88,7 +89,7 @@ pub async fn handle_new(
         return Err(format!("directory '{}' already exists", dest.display()).into());
     }
 
-    let (erno_dep, erno_angular_dep) = resolve_erno_deps(erno_path);
+    let deps = resolve_erno_deps(erno_path);
     let jwt_secret = generate_jwt_secret();
     let db_name = name.replace('-', "_");
     let db_password = db_name.clone();
@@ -104,13 +105,13 @@ pub async fn handle_new(
 
     let angular_version = erno_path.and_then(read_angular_version_from_dist);
 
-    create_api(&dest, name, &db_name, &jwt_secret, &db_password, &erno_dep);
+    create_api(&dest, name, &db_name, &jwt_secret, &db_password, &deps);
     ionic_new_app(name, &bundle_id, &dest);
     patch_app(
         &dest,
         name,
         &bundle_id,
-        &erno_angular_dep,
+        &deps.angular,
         angular_version.as_deref(),
     );
     // Install once, after adding Erno and Capacitor to the Ionic scaffold.
@@ -168,21 +169,41 @@ pub fn decide_start_dev(dev: bool, no_dev: bool, is_tty: bool) -> Result<bool, S
 
 // ── Erno dependency resolution ────────────────────────────────────────────────
 
-fn resolve_erno_deps(erno_path: Option<&str>) -> (String, String) {
+/// Dependency values written into a generated project.
+struct ErnoDeps {
+    /// `erno` in `api/Cargo.toml`.
+    erno: String,
+    /// `erno-test-utils` in `api/Cargo.toml`, always from the same source as `erno`.
+    test_utils: String,
+    /// `erno-angular` in `app/package.json`.
+    angular: String,
+}
+
+fn resolve_erno_deps(erno_path: Option<&str>) -> ErnoDeps {
     match erno_path {
         Some(p) => {
             let (repo_root, api_path) = resolve_local_erno_paths(p);
             let tarball = pack_local_erno_angular(&repo_root);
-            (
-                format!(r#"{{ path = "{}" }}"#, api_path.display()),
-                format!("file:{}", tarball.display()),
-            )
+            let (erno, test_utils) = local_crate_deps(&repo_root, &api_path);
+            ErnoDeps {
+                erno,
+                test_utils,
+                angular: format!("file:{}", tarball.display()),
+            }
         }
-        None => (
-            crate::version::erno_git_dep(),
-            crate::version::erno_angular_tarball_url(),
-        ),
+        // Cargo finds each crate by name inside the one tagged repository.
+        None => ErnoDeps {
+            erno: erno_git_dep(),
+            test_utils: erno_git_dep(),
+            angular: erno_angular_tarball_url(),
+        },
     }
+}
+
+/// The `erno` and `erno-test-utils` dependency values for a local checkout.
+fn local_crate_deps(repo_root: &Path, api_path: &Path) -> (String, String) {
+    let dep = |path: &Path| format!(r#"{{ path = "{}" }}"#, path.display());
+    (dep(api_path), dep(&repo_root.join("test-utils")))
 }
 
 /// Pack `app/dist/erno-angular` so the generated app depends on a tarball
@@ -307,15 +328,6 @@ fn write(path: &Path, content: &str) {
     });
 }
 
-fn with_test_utils_feature(dep: &str) -> String {
-    let trimmed = dep.trim();
-    if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-        format!("{{ {}, features = [\"test-utils\"] }}", inner.trim())
-    } else {
-        format!("{trimmed}, features = [\"test-utils\"]")
-    }
-}
-
 fn render(template: &str, vars: &[(&str, &str)]) -> String {
     vars.iter().fold(template.to_string(), |s, (k, v)| {
         s.replace(&format!("{{{{{k}}}}}"), v)
@@ -330,11 +342,10 @@ fn create_api(
     db_name: &str,
     jwt_secret: &str,
     db_password: &str,
-    erno_dep: &str,
+    deps: &ErnoDeps,
 ) {
     let api = dest.join("api");
     let crate_name = name.replace('-', "_");
-    let erno_dep_test = with_test_utils_feature(erno_dep);
 
     write(
         &api.join("Cargo.toml"),
@@ -342,8 +353,8 @@ fn create_api(
             API_CARGO_TOML,
             &[
                 ("name", name),
-                ("erno_dep", erno_dep),
-                ("erno_dep_test", &erno_dep_test),
+                ("erno_dep", &deps.erno),
+                ("erno_test_utils_dep", &deps.test_utils),
             ],
         ),
     );
@@ -807,9 +818,15 @@ fn print_next_steps(name: &str, starting_dev: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{decide_start_dev, ionic_start_args, resolve_erno_deps};
+    use super::{
+        decide_start_dev, ionic_start_args, local_crate_deps, render, resolve_erno_deps,
+        API_CARGO_TOML, API_TESTS_COMMON,
+    };
+    use crate::version::{erno_angular_tarball_url, erno_git_dep};
     use lets_expect::lets_expect;
+    use std::path::Path;
     use std::process::Command;
+    use toml::{Table, Value};
 
     lets_expect! {
         expect(ionic_start_args()) to equal([
@@ -824,6 +841,11 @@ mod tests {
             "--no-interactive",
             "--confirm=false",
         ])
+
+        expect(local_crate_deps(Path::new("/erno"), Path::new("/erno/api"))) to equal((
+            r#"{ path = "/erno/api" }"#.to_string(),
+            r#"{ path = "/erno/test-utils" }"#.to_string(),
+        ))
     }
 
     fn scratch_dir(prefix: &str) -> std::path::PathBuf {
@@ -853,16 +875,46 @@ mod tests {
 
     #[test]
     fn default_deps_are_tagged_git_and_tarball() {
-        let (dep, angular) = resolve_erno_deps(None);
-        let v = env!("CARGO_PKG_VERSION");
-        assert!(dep.contains("git = "), "{dep}");
-        assert!(dep.contains(&format!("tag = \"v{v}\"")), "{dep}");
-        assert_eq!(
-            angular,
-            format!(
-                "https://github.com/tomekpiotrowski/erno/releases/download/v{v}/erno-angular-{v}.tgz"
+        let deps = resolve_erno_deps(None);
+        assert_eq!(deps.erno, erno_git_dep());
+        assert_eq!(deps.test_utils, erno_git_dep());
+        assert_eq!(deps.angular, erno_angular_tarball_url());
+    }
+
+    fn dependency(manifest: &Table, section: &str, name: &str) -> Option<Value> {
+        manifest.get(section)?.get(name).cloned()
+    }
+
+    #[test]
+    fn generated_api_manifest_takes_test_helpers_from_their_own_crate() {
+        let (erno, test_utils) = local_crate_deps(Path::new("/erno"), Path::new("/erno/api"));
+        for (erno, test_utils) in [(erno, test_utils), (erno_git_dep(), erno_git_dep())] {
+            let manifest: Table = render(
+                API_CARGO_TOML,
+                &[
+                    ("name", "acme"),
+                    ("erno_dep", &erno),
+                    ("erno_test_utils_dep", &test_utils),
+                ],
             )
-        );
+            .parse()
+            .expect("generated Cargo.toml is valid");
+            let value = |text: &str| format!("v = {text}").parse::<Table>().unwrap()["v"].clone();
+
+            assert_eq!(
+                dependency(&manifest, "dependencies", "erno"),
+                Some(value(&erno))
+            );
+            assert_eq!(
+                dependency(&manifest, "dev-dependencies", "erno-test-utils"),
+                Some(value(&test_utils))
+            );
+            assert_eq!(dependency(&manifest, "dev-dependencies", "erno"), None);
+            // Unequal values bring back the double compilation.
+            let dev = &manifest["profile"]["dev"];
+            assert_eq!(dev["debug"], dev["build-override"]["debug"]);
+        }
+        assert!(API_TESTS_COMMON.contains("erno_test_utils::"));
     }
 
     #[test]

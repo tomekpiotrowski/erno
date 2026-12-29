@@ -20,5 +20,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
-erno = {{erno_dep_test}}
+erno-test-utils = {{erno_test_utils_dep}}
 
+# Lets `cargo build` reuse what `cargo test` compiled. Both values must match:
+# otherwise Cargo builds the crates its macros use, and everything above them,
+# twice. Set both to true to inspect variables in a debugger.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.build-override]
+debug = "line-tables-only"
