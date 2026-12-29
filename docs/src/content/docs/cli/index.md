@@ -92,7 +92,7 @@ These work on either side of the subcommand — `erno -q build` and `erno build 
 | `--no-color` | Disable ANSI colour, and with it emoji. `NO_COLOR` and `CLICOLOR_FORCE` are also honoured. |
 | `--no-emoji` | Fall back to `ok`/`warn`/`fail` word markers, keeping colour. `ERNO_EMOJI=0` does the same. |
 | `--quiet`, `-q` | Print only warnings, errors, and results. Never hides a failure. |
-| `--verbose`, `-v` | Print more detail. In `dev`, stream every child log line; in `deploy init`, list every generated file. |
+| `--verbose`, `-v` | Print more detail. In `dev`, stream every child log line; in concurrent `lint` and `test` runs, stream child lines live with `[package]` prefixes instead of buffering each package until completion; in `deploy init`, list every generated file. |
 
 Colour is enabled when stderr is a terminal that understands ANSI, and disabled when it is piped or redirected — no flag needed for CI.
 
@@ -229,7 +229,7 @@ dir  = "app"
   args    = ["run", "build"]
 ```
 
-**Declaration order is execution order.** Packages run top to bottom, sequentially, which is how build dependency order is expressed — put the package that generates an artifact above the package that consumes it. There is no dependency graph and no parallelism.
+**Declaration order is dependency order.** `erno build`, `erno lint --fix`, and any command run with `--jobs 1` execute packages strictly top to bottom — put a package that generates an artifact above the package that consumes it. `erno lint` (without `--fix`) and `erno test` run independent packages concurrently up to `--jobs` / `ERNO_JOBS`, keeping packages that share a `serial_group` sequential in declaration order and running `kind = "e2e"` only after all non-end-to-end packages finish.
 
 | Package key | Default | Meaning |
 |-------------|---------|---------|
@@ -238,6 +238,7 @@ dir  = "app"
 | `default` | `true` | `false` means opt in with `--package <name>` or `--all`. |
 | `database` | `false` | Ensure the test database exists before this package's test phase. |
 | `kind` | — | Only `"e2e"` is recognised. The CLI orchestrates that package itself and ignores its declared test steps. |
+| `serial_group` | — | Optional non-empty group name. Packages sharing a `serial_group` run sequentially in declaration order during concurrent `lint` and `test` runs (for example Cargo workspace members sharing `target/.cargo-lock`), while still running concurrently with other groups and ungrouped packages. |
 | `[[package.dev]]` | — | At most one long-running process for `erno dev`. Required `command` and `url`; optional `args`, `default`. Not a `build`/`lint`/`test` phase. |
 
 | Step key | Default | Meaning |
@@ -273,12 +274,15 @@ Runs each selected package's `build` steps in declaration order. A package with 
 
 ```sh
 erno lint
+erno lint --jobs 4
 erno lint --fix
 erno lint --package api
 erno lint --all
 ```
 
-Runs each selected package's `lint` steps. `--fix` swaps in each step's `fix` arguments — typically `cargo fmt` in place of `cargo fmt --check`, and `clippy --fix` in place of `clippy -D warnings`. Steps that define no `fix` still run in check mode, so `--fix` never silently skips a check.
+Runs each selected package's `lint` steps. Independent packages run concurrently up to `--jobs` / `ERNO_JOBS`, buffering each package's output into one contiguous `[package]` block upon completion (or streaming live when `--verbose` or `--jobs 1` is passed). Packages that share a `serial_group` in `erno.toml` stay sequential in declaration order.
+
+`--fix` swaps in each step's `fix` arguments — typically `cargo fmt` in place of `cargo fmt --check`, and `clippy --fix` in place of `clippy -D warnings` — and runs strictly sequentially because auto-fixers write to disk. Steps that define no `fix` still run in check mode, so `--fix` never silently skips a check.
 
 Exits non-zero if any step fails.
 
@@ -288,6 +292,7 @@ Exits non-zero if any step fails.
 
 ```sh
 erno test
+erno test --jobs 4
 erno test --api
 erno test --app
 erno test --e2e
@@ -296,7 +301,7 @@ erno test --package puzzles
 erno test --api -- health
 ```
 
-Runs each selected package's `test` steps. Ensures the test database from `api/config/test.toml` exists first when any selected package sets `database = true` or is the e2e package. The e2e package is special-cased: the CLI allocates two free ports, boots the API, waits for `/liveness`, runs Playwright, and tears the API down. See [Testing](/api/testing/).
+Runs each selected package's `test` steps. Independent non-end-to-end packages run concurrently up to `--jobs` / `ERNO_JOBS` (respecting `serial_group`), buffering each package's output into one contiguous `[package]` block upon completion unless `--verbose` or `--jobs 1` is passed. Ensures the test database from `api/config/test.toml` exists first when any selected package sets `database = true` or is the e2e package. The e2e package is special-cased and always runs only after all non-end-to-end packages complete (and is skipped if `--fail-fast` stops on an earlier failure): the CLI allocates two free ports, boots the API, waits for `/liveness`, runs Playwright, and tears the API down. See [Testing](/api/testing/).
 
 Runs never share a database, so separate git worktrees of a project, or two runs in the same one, can test at the same time:
 
@@ -340,6 +345,7 @@ These flags are shared by `build`, `lint`, and `test`:
 | `--all` | Include packages *and* steps marked `default = false`. |
 | `--no-e2e` | Drop the e2e package from the selection. |
 | `--fail-fast` | Stop after the first failing package. |
+| `-j`, `--jobs <N>` | Maximum number of independent packages to run concurrently in `lint` (without `--fix`) and `test`. Also reads `ERNO_JOBS`. Defaults to `min(available_parallelism / 4, 4).max(2)`. Pass `1` for strictly sequential execution. |
 | `-- <args>` | Forwarded to the selected package's steps. Requires exactly one package. |
 
 With no flags, every package with `default = true` runs, and within them every step with `default = true`.
@@ -362,7 +368,7 @@ Each command prints a per-package `ok` / `fail` summary and exits non-zero if an
 🎉 build finished in 1m 00s
 ```
 
-Every step is timed, and so is every package. The summary and the closing line are results, not narration, so `--quiet` keeps them.
+Every step is timed, and so is every package. The summary always lists packages in their `erno.toml` declaration order with each package's individual duration plus the wall-clock total. The summary and the closing line are results, not narration, so `--quiet` keeps them.
 
 ## setup
 

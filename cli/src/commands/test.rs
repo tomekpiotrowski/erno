@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use crate::commands::dev::resolve_project_root;
 use crate::commands::packages::{
-    ensure_bun_modules, load_packages, prefix_pipe, run_phase, run_prefixed, select, Phase,
-    SelectionArgs,
+    ensure_bun_modules, load_packages, prefix_pipe, resolve_current_jobs, run_phase, run_prefixed,
+    select, Phase, SelectionArgs,
 };
 use crate::global_config::GlobalConfig;
 use crate::run_database;
@@ -25,6 +25,7 @@ pub async fn handle_test(args: SelectionArgs) -> ui::Cmd {
     let root = resolve_project_root(None)?;
     let all = load_packages(&root)?;
     let selected = select(&all, &args)?;
+    let jobs = resolve_current_jobs(args.jobs)?;
 
     // Each package that declares `database` gets its own test database, so a
     // single hardcoded api/config/test.toml is not enough. Duplicates are
@@ -50,8 +51,10 @@ pub async fn handle_test(args: SelectionArgs) -> ui::Cmd {
     };
     let e2e_url = e2e_database.as_ref().map(|db| db.url.clone());
 
-    // The e2e package is not a plain command: it allocates ports, boots the API,
-    // and tears it down again. Everything else runs its declared steps.
+    // The end-to-end package is not a plain command: it allocates ports, boots
+    // the API, and tears it down again. `run_phase` executes all non-end-to-end
+    // packages first (concurrently when `jobs > 1`) and invokes this callback
+    // afterwards, skipping it if `--fail-fast` tripped on an earlier failure.
     let mut e2e_passed = None;
     let ok = run_phase(
         &root,
@@ -59,6 +62,7 @@ pub async fn handle_test(args: SelectionArgs) -> ui::Cmd {
         Phase::Test,
         false,
         &args,
+        jobs,
         &mut |package| {
             if !package.is_e2e() {
                 return None;

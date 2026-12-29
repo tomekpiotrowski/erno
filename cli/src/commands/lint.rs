@@ -1,7 +1,9 @@
 use clap::Args;
 
 use crate::commands::dev::resolve_project_root;
-use crate::commands::packages::{load_packages, run_phase, select, Phase, SelectionArgs};
+use crate::commands::packages::{
+    load_packages, resolve_current_jobs, run_phase, select, Phase, SelectionArgs,
+};
 use crate::ui;
 
 #[derive(Args, Debug, Default)]
@@ -17,6 +19,7 @@ pub async fn handle_lint(args: LintArgs) -> ui::Cmd {
     let root = resolve_project_root(None)?;
     let all = load_packages(&root)?;
     let selected = select(&all, &args.selection)?;
+    let jobs = resolve_current_jobs(args.selection.jobs)?;
 
     if run_phase(
         &root,
@@ -24,6 +27,7 @@ pub async fn handle_lint(args: LintArgs) -> ui::Cmd {
         Phase::Lint,
         args.fix,
         &args.selection,
+        jobs,
         &mut |_| None,
     ) {
         Ok(())

@@ -2,18 +2,31 @@
 //! `erno build`, `erno lint`, and `erno test`.
 //!
 //! A project declares its packages once, in declaration order, and each package
-//! declares the steps for each phase. Declaration order *is* execution order —
-//! that is how build dependency order is expressed, and why there is no
-//! dependency graph and no parallelism here.
+//! declares the steps for each phase. `erno build`, `erno lint --fix`, and
+//! `--jobs 1` run strictly sequentially in declaration order. `erno lint`
+//! (without `--fix`) and `erno test` run independent packages concurrently up
+//! to `--jobs` / `ERNO_JOBS`, keeping packages that share a `serial_group`
+//! sequential in declaration order and deferring `kind = "e2e"` until all
+//! non-end-to-end lanes complete. Summary rows always print in declaration
+//! order.
 
+use std::collections::HashMap;
+use std::fs::read_to_string;
+use std::io::{BufRead, BufReader, Read};
+use std::iter::once;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::thread::{available_parallelism, scope, spawn};
 use std::time::{Duration, Instant};
 
 use clap::Args;
 use serde::Deserialize;
 
-use crate::ui;
+use crate::bun;
+use crate::ui::{self, Face, Level, PackageOutput, Row, Stream};
 
 /// Package selection flags, shared by `build`, `lint`, and `test`.
 #[derive(Args, Debug, Default)]
@@ -39,9 +52,51 @@ pub struct SelectionArgs {
     /// Stop after the first failing package
     #[arg(long)]
     pub fail_fast: bool,
+    /// Maximum number of independent packages to run concurrently
+    #[arg(
+        long,
+        short = 'j',
+        env = "ERNO_JOBS",
+        value_name = "N",
+        value_parser = parse_jobs
+    )]
+    pub jobs: Option<usize>,
     /// Arguments forwarded to the single selected package's steps
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub rest: Vec<String>,
+}
+
+/// Parse a `--jobs` or `ERNO_JOBS` string into a positive worker count.
+///
+/// Rejects zero and non-numeric values before any package or database setup runs.
+pub fn parse_jobs(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    let count = trimmed.parse::<usize>().map_err(|_| {
+        format!("invalid --jobs / ERNO_JOBS value '{raw}': expected a positive integer")
+    })?;
+    if count == 0 {
+        return Err("invalid --jobs / ERNO_JOBS value '0': must be at least 1".into());
+    }
+    Ok(count)
+}
+
+/// Resolve effective package concurrency from an optional override and host parallelism.
+///
+/// Defaults to `min(available / 4, 4).max(2)` so independent packages run in
+/// parallel without oversubscribing the machine when tools like Cargo also
+/// spawn internal worker threads.
+pub fn resolve_jobs(flag: Option<usize>, available: usize) -> Result<usize, String> {
+    match flag {
+        Some(0) => Err("invalid --jobs / ERNO_JOBS value '0': must be at least 1".into()),
+        Some(count) => Ok(count),
+        None => Ok((available / 4).clamp(2, 4)),
+    }
+}
+
+/// Resolve effective package concurrency for the current host.
+pub fn resolve_current_jobs(flag: Option<usize>) -> Result<usize, String> {
+    let available = available_parallelism().map(NonZeroUsize::get).unwrap_or(1);
+    resolve_jobs(flag, available)
 }
 
 impl SelectionArgs {
@@ -103,6 +158,14 @@ pub struct Package {
     /// Only `"e2e"` is recognised; the CLI orchestrates that one itself.
     #[serde(default)]
     pub kind: Option<String>,
+    /// Optional serialization group for concurrent `lint` and `test` runs.
+    ///
+    /// Packages sharing the same group run sequentially in declaration order
+    /// (for example Cargo workspace members sharing `target/.cargo-lock`),
+    /// while still running concurrently with other groups and ungrouped
+    /// packages.
+    #[serde(default)]
+    pub serial_group: Option<String>,
     #[serde(default)]
     pub build: Vec<Step>,
     #[serde(default)]
@@ -190,8 +253,8 @@ pub fn load_packages(root: &Path) -> Result<Vec<Package>, String> {
     if !path.is_file() {
         return Ok(conventional(root));
     }
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let raw =
+        read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let manifest: Manifest =
         toml::from_str(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
     validate(&manifest.package)?;
@@ -212,6 +275,14 @@ fn validate(packages: &[Package]) -> Result<(), String> {
             if kind != "e2e" {
                 return Err(format!(
                     "package '{}' has unknown kind '{kind}' (only \"e2e\" is recognised)",
+                    p.name
+                ));
+            }
+        }
+        if let Some(group) = &p.serial_group {
+            if group.trim().is_empty() {
+                return Err(format!(
+                    "package '{}' has an empty serial_group; omit it or provide a non-empty group name",
                     p.name
                 ));
             }
@@ -280,6 +351,7 @@ fn conventional(root: &Path) -> Vec<Package> {
             default: true,
             database: true,
             kind: Some("e2e".into()),
+            serial_group: None,
             build: Vec::new(),
             lint: Vec::new(),
             test: Vec::new(),
@@ -298,6 +370,7 @@ fn rust_package(name: &str, dir: &str) -> Package {
         default: true,
         database: true,
         kind: None,
+        serial_group: None,
         build: vec![step("cargo", &["build"])],
         lint: vec![
             lint_step("cargo", &["fmt", "--check"], &["fmt"]),
@@ -342,6 +415,7 @@ fn javascript_package(root: &Path, name: &str, dir: &str) -> Option<Package> {
         default: true,
         database: false,
         kind: None,
+        serial_group: None,
         build,
         lint,
         test,
@@ -366,7 +440,7 @@ fn lint_step(command: &str, args: &[&str], fix: &[&str]) -> Step {
 }
 
 fn has_script(dir: &Path, name: &str) -> bool {
-    std::fs::read_to_string(dir.join("package.json"))
+    read_to_string(dir.join("package.json"))
         .map(|raw| raw.contains(&format!("\"{name}\"")))
         .unwrap_or(false)
 }
@@ -433,25 +507,195 @@ fn steps_to_run(package: &Package, phase: Phase, all: bool) -> Vec<&Step> {
         .collect()
 }
 
-/// Run one phase across the selected packages, in declaration order.
+#[derive(Debug, Clone, Copy)]
+struct IndexedPackage<'a> {
+    decl_index: usize,
+    package: &'a Package,
+}
+
+#[derive(Debug)]
+struct PhaseSchedule<'a> {
+    lanes: Vec<Vec<IndexedPackage<'a>>>,
+    e2e: Vec<IndexedPackage<'a>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PackageRunResult {
+    decl_index: usize,
+    name: String,
+    ok: bool,
+    elapsed: Duration,
+}
+
+/// Partition selected packages into concurrent lanes and a post-lane end-to-end stage.
 ///
-/// `special` gets first refusal on each package; returning `Some(ok)` means it
-/// handled the package itself (that is how `erno test` runs the e2e
-/// orchestration), and `None` falls through to the declared steps.
-pub fn run_phase(
+/// Packages sharing a `serial_group` collapse into one ordered lane at the
+/// position of their first appearance, while ungrouped packages each get their
+/// own single-package lane. Any `kind = "e2e"` package is deferred to `e2e` so
+/// it runs only after all non-end-to-end lanes complete.
+fn build_schedule<'a>(selected: &[&'a Package], phase: Phase, all: bool) -> PhaseSchedule<'a> {
+    let mut lanes: Vec<Vec<IndexedPackage<'a>>> = Vec::new();
+    let mut group_lanes: HashMap<&'a str, usize> = HashMap::new();
+    let mut e2e: Vec<IndexedPackage<'a>> = Vec::new();
+
+    for (decl_index, package) in selected.iter().copied().enumerate() {
+        let indexed = IndexedPackage {
+            decl_index,
+            package,
+        };
+        if package.is_e2e() {
+            if phase == Phase::Test || !steps_to_run(package, phase, all).is_empty() {
+                e2e.push(indexed);
+            }
+            continue;
+        }
+        if steps_to_run(package, phase, all).is_empty() {
+            continue;
+        }
+        if let Some(group) = package.serial_group.as_deref() {
+            if let Some(&lane_idx) = group_lanes.get(group) {
+                lanes[lane_idx].push(indexed);
+            } else {
+                let lane_idx = lanes.len();
+                group_lanes.insert(group, lane_idx);
+                lanes.push(vec![indexed]);
+            }
+        } else {
+            lanes.push(vec![indexed]);
+        }
+    }
+
+    PhaseSchedule { lanes, e2e }
+}
+
+/// Execute scheduled lanes with bounded concurrency, then run end-to-end packages.
+///
+/// Extracted from [`run_phase`] so bounded parallelism, `serial_group` ordering,
+/// end-to-end deferral, `--fail-fast` cancellation, and declaration-order
+/// summary sorting can be unit-tested without spawning external tools.
+fn execute_schedule<'a, F, E>(
+    schedule: &PhaseSchedule<'a>,
+    jobs: usize,
+    fail_fast: bool,
+    run_lane_package: F,
+    mut run_e2e_package: E,
+) -> Vec<PackageRunResult>
+where
+    F: Fn(&Package) -> bool + Sync,
+    E: FnMut(&Package) -> Option<bool>,
+{
+    let worker_count = jobs.min(schedule.lanes.len());
+    let results = Mutex::new(Vec::new());
+    let stop = AtomicBool::new(false);
+
+    if worker_count <= 1 {
+        'outer: for lane in &schedule.lanes {
+            for item in lane {
+                if fail_fast && stop.load(Ordering::Acquire) {
+                    break 'outer;
+                }
+                let started = Instant::now();
+                let ok = run_lane_package(item.package);
+                results
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(PackageRunResult {
+                        decl_index: item.decl_index,
+                        name: item.package.name.clone(),
+                        ok,
+                        elapsed: started.elapsed(),
+                    });
+                if !ok && fail_fast {
+                    stop.store(true, Ordering::Release);
+                    break 'outer;
+                }
+            }
+        }
+    } else {
+        let next_lane = AtomicUsize::new(0);
+        scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| loop {
+                    if fail_fast && stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let lane_idx = next_lane.fetch_add(1, Ordering::Relaxed);
+                    let Some(lane) = schedule.lanes.get(lane_idx) else {
+                        break;
+                    };
+                    for item in lane {
+                        if fail_fast && stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let started = Instant::now();
+                        let ok = run_lane_package(item.package);
+                        results.lock().unwrap_or_else(PoisonError::into_inner).push(
+                            PackageRunResult {
+                                decl_index: item.decl_index,
+                                name: item.package.name.clone(),
+                                ok,
+                                elapsed: started.elapsed(),
+                            },
+                        );
+                        if !ok && fail_fast {
+                            stop.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let mut finished = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+
+    for item in &schedule.e2e {
+        if fail_fast && stop.load(Ordering::Acquire) {
+            break;
+        }
+        let started = Instant::now();
+        let Some(ok) = run_e2e_package(item.package) else {
+            continue;
+        };
+        finished.push(PackageRunResult {
+            decl_index: item.decl_index,
+            name: item.package.name.clone(),
+            ok,
+            elapsed: started.elapsed(),
+        });
+        if !ok && fail_fast {
+            stop.store(true, Ordering::Release);
+            break;
+        }
+    }
+
+    finished.sort_by_key(|r| r.decl_index);
+    finished
+}
+
+/// Run selected packages strictly sequentially in declaration order.
+///
+/// For `Phase::Test`, `kind = "e2e"` packages are still deferred until all
+/// non-end-to-end packages complete so end-to-end orchestration never starts
+/// before unit tests, while returned results remain sorted in declaration order.
+fn run_sequential(
     root: &Path,
     selected: &[&Package],
     phase: Phase,
     fix: bool,
     args: &SelectionArgs,
     special: &mut dyn FnMut(&Package) -> Option<bool>,
-) -> bool {
-    let started = Instant::now();
-    let mut results: Vec<(String, bool, Duration)> = Vec::new();
+) -> Vec<PackageRunResult> {
+    let mut results: Vec<PackageRunResult> = Vec::new();
+    let mut deferred_e2e: Vec<(usize, &Package)> = Vec::new();
+    let mut stopped = false;
 
-    for package in selected {
+    for (decl_index, package) in selected.iter().copied().enumerate() {
+        if phase == Phase::Test && package.is_e2e() {
+            deferred_e2e.push((decl_index, package));
+            continue;
+        }
         let steps = steps_to_run(package, phase, args.all);
-
         let package_started = Instant::now();
         let ok = match special(package) {
             Some(handled) => handled,
@@ -459,16 +703,127 @@ pub fn run_phase(
                 if steps.is_empty() {
                     continue;
                 }
-                ui::section(phase.icon(), &package.name);
-                run_steps(root, package, &steps, fix, &args.rest)
+                run_package_steps(
+                    root,
+                    package,
+                    &steps,
+                    phase.icon(),
+                    fix,
+                    &args.rest,
+                    OutputMode::Alone,
+                )
             }
         };
-
-        results.push((package.name.clone(), ok, package_started.elapsed()));
+        results.push(PackageRunResult {
+            decl_index,
+            name: package.name.clone(),
+            ok,
+            elapsed: package_started.elapsed(),
+        });
         if !ok && args.fail_fast {
+            stopped = true;
             break;
         }
     }
+
+    if !stopped {
+        for (decl_index, package) in deferred_e2e {
+            let steps = steps_to_run(package, phase, args.all);
+            let package_started = Instant::now();
+            let ok = match special(package) {
+                Some(handled) => handled,
+                None => {
+                    if steps.is_empty() {
+                        continue;
+                    }
+                    run_package_steps(
+                        root,
+                        package,
+                        &steps,
+                        phase.icon(),
+                        fix,
+                        &args.rest,
+                        OutputMode::Alone,
+                    )
+                }
+            };
+            results.push(PackageRunResult {
+                decl_index,
+                name: package.name.clone(),
+                ok,
+                elapsed: package_started.elapsed(),
+            });
+            if !ok && args.fail_fast {
+                break;
+            }
+        }
+    }
+
+    results.sort_by_key(|r| r.decl_index);
+    results
+}
+
+/// Run one phase across the selected packages.
+///
+/// `Phase::Build`, `fix == true`, and `jobs == 1` execute sequentially in
+/// declaration order. `Phase::Lint` (without `--fix`) and `Phase::Test` with
+/// `jobs > 1` execute independent lanes concurrently and flush buffered output
+/// per package on completion unless `--verbose` is active.
+///
+/// `special` gets first refusal on each package; returning `Some(ok)` means it
+/// handled the package itself (that is how `erno test` runs the end-to-end
+/// orchestration), and `None` falls through to the declared steps.
+pub fn run_phase(
+    root: &Path,
+    selected: &[&Package],
+    phase: Phase,
+    fix: bool,
+    args: &SelectionArgs,
+    jobs: usize,
+    special: &mut dyn FnMut(&Package) -> Option<bool>,
+) -> bool {
+    let started = Instant::now();
+    let jobs = jobs.max(1);
+
+    let results = if matches!(phase, Phase::Lint | Phase::Test) && !fix && jobs > 1 {
+        let schedule = build_schedule(selected, phase, args.all);
+        let worker_count = jobs.min(schedule.lanes.len());
+        let output = match (worker_count > 1, ui::verbose()) {
+            (false, _) => OutputMode::Alone,
+            (true, false) => OutputMode::Buffered,
+            (true, true) => OutputMode::Interleaved,
+        };
+        install_shared_modules(root, &schedule);
+        execute_schedule(
+            &schedule,
+            worker_count.max(1),
+            args.fail_fast,
+            |package| {
+                let steps = steps_to_run(package, phase, args.all);
+                run_package_steps(root, package, &steps, phase.icon(), fix, &args.rest, output)
+            },
+            |package| {
+                if let Some(handled) = special(package) {
+                    return Some(handled);
+                }
+                let steps = steps_to_run(package, phase, args.all);
+                if steps.is_empty() {
+                    return None;
+                }
+                Some(run_package_steps(
+                    root,
+                    package,
+                    &steps,
+                    phase.icon(),
+                    fix,
+                    &args.rest,
+                    OutputMode::Alone,
+                ))
+            },
+        )
+    } else {
+        run_sequential(root, selected, phase, fix, args, special)
+    };
 
     if results.is_empty() {
         ui::info(format!("nothing to {}", phase.label()));
@@ -477,25 +832,22 @@ pub fn run_phase(
 
     // The summary is the command's result, not narration, so `--quiet` keeps it
     // — which is why it goes through `emit` rather than `ui::ok`/`ui::fail`.
-    let rows: Vec<ui::Row> = results
+    let rows: Vec<Row> = results
         .iter()
-        .map(|(name, ok, took)| ui::Row {
-            level: if *ok { ui::Level::Ok } else { ui::Level::Fail },
-            label: name.clone(),
-            detail: Some(ui::fmt_duration(*took)),
+        .map(|result| Row {
+            level: if result.ok { Level::Ok } else { Level::Fail },
+            label: result.name.clone(),
+            detail: Some(ui::fmt_duration(result.elapsed)),
             hint: None,
         })
         .collect();
-    ui::emit(ui::Stream::Err, "");
-    ui::emit_block(
-        ui::Stream::Err,
-        &ui::render_rows(ui::Face::current(), &rows),
-    );
+    ui::emit(Stream::Err, "");
+    ui::emit_block(Stream::Err, &ui::render_rows(Face::current(), &rows));
 
     let total = ui::fmt_duration(started.elapsed());
-    let failures = results.iter().filter(|(_, ok, _)| !ok).count();
+    let failures = results.iter().filter(|r| !r.ok).count();
     if failures > 0 {
-        ui::emit(ui::Stream::Err, "");
+        ui::emit(Stream::Err, "");
         ui::fatal(&format!(
             "{failures} of {} packages failed in {total}",
             results.len()
@@ -509,9 +861,103 @@ pub fn run_phase(
     true
 }
 
-fn run_steps(root: &Path, package: &Package, steps: &[&Step], fix: bool, rest: &[String]) -> bool {
+/// How a package's output reaches the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    /// Line by line, with nothing else running.
+    Alone,
+    /// Line by line among other packages, so every row must name its package.
+    Interleaved,
+    /// In one block once the package finishes.
+    Buffered,
+}
+
+/// Install missing `node_modules` before any lane starts.
+///
+/// A package may run tools from another package's `node_modules`, and several
+/// may share one directory. Sequential runs get that right by declaration
+/// order; concurrent lanes would look for tools that are not there yet, or
+/// install into one directory twice.
+///
+/// A failed install is not final here: the package tries again in its own lane
+/// and is reported as failed there.
+fn install_shared_modules(root: &Path, schedule: &PhaseSchedule<'_>) {
+    let mut scheduled: Vec<&IndexedPackage<'_>> = schedule.lanes.iter().flatten().collect();
+    scheduled.sort_by_key(|item| item.decl_index);
+    for item in scheduled {
+        let dir = root.join(&item.package.dir);
+        if dir.join("package.json").is_file() {
+            ensure_bun_modules(&dir, &item.package.name);
+        }
+    }
+}
+
+enum OutputSink<'a> {
+    Stream,
+    /// Streams like `Stream`, but timing rows name their package.
+    Interleaved,
+    Buffer(&'a mut Vec<(Stream, String)>),
+}
+
+fn emit_line(sink: &mut OutputSink<'_>, stream: Stream, label: &str, line: &str) {
+    match sink {
+        OutputSink::Stream | OutputSink::Interleaved => ui::prefixed(stream, label, line),
+        OutputSink::Buffer(lines) => lines.push((stream, line.to_string())),
+    }
+}
+
+fn run_package_steps(
+    root: &Path,
+    package: &Package,
+    steps: &[&Step],
+    icon: &str,
+    fix: bool,
+    rest: &[String],
+    output: OutputMode,
+) -> bool {
+    if output != OutputMode::Buffered {
+        ui::section(icon, &package.name);
+        let mut sink = if output == OutputMode::Interleaved {
+            OutputSink::Interleaved
+        } else {
+            OutputSink::Stream
+        };
+        return run_steps_with_sink(root, package, steps, fix, rest, &mut sink, None);
+    }
+
+    let mut lines = Vec::new();
+    let mut step_rows = Vec::new();
+    let ok = run_steps_with_sink(
+        root,
+        package,
+        steps,
+        fix,
+        rest,
+        &mut OutputSink::Buffer(&mut lines),
+        Some(&mut step_rows),
+    );
+    ui::flush_package_output(&PackageOutput {
+        icon,
+        package: &package.name,
+        lines: &lines,
+        step_rows: &step_rows,
+    });
+    ok
+}
+
+fn run_steps_with_sink(
+    root: &Path,
+    package: &Package,
+    steps: &[&Step],
+    fix: bool,
+    rest: &[String],
+    sink: &mut OutputSink<'_>,
+    mut buffered_rows: Option<&mut Vec<(bool, String)>>,
+) -> bool {
     let dir = root.join(&package.dir);
-    if dir.join("package.json").is_file() && !ensure_bun_modules(&dir, &package.name) {
+    if dir.join("package.json").is_file()
+        && !ensure_bun_modules_with_sink(&dir, &package.name, sink)
+    {
         return false;
     }
     // Sized up front so every step's time sits in the same column, however
@@ -522,6 +968,12 @@ fn run_steps(root: &Path, package: &Package, steps: &[&Step], fix: bool, rest: &
         .collect();
     let width = ui::column_width(labels.iter().map(String::as_str));
 
+    let owner = if matches!(sink, OutputSink::Interleaved) {
+        format!("[{}] ", package.name)
+    } else {
+        String::new()
+    };
+
     for (step, label) in steps.iter().zip(&labels) {
         let mut cmd = Command::new(&step.command);
         cmd.args(step.resolved_args(fix))
@@ -529,18 +981,26 @@ fn run_steps(root: &Path, package: &Package, steps: &[&Step], fix: bool, rest: &
             .current_dir(&dir);
 
         let started = Instant::now();
-        let ok = run_prefixed(&mut cmd, &package.name);
+        let ok = run_command_with_sink(&mut cmd, &package.name, sink);
 
         // The step's own output has already scrolled past by now, so this row
         // is what says which step that was and where the time went. A failing
         // one is a result, not narration, so `--quiet` keeps it.
-        let text = format!("{label:<width$}  {}", ui::fmt_duration(started.elapsed()));
-        if ok {
+        let text = format!(
+            "{owner}{label:<width$}  {}",
+            ui::fmt_duration(started.elapsed())
+        );
+        if let Some(rows) = buffered_rows.as_mut() {
+            rows.push((ok, text));
+            if !ok {
+                return false;
+            }
+        } else if ok {
             ui::ok(text);
         } else {
             ui::emit(
-                ui::Stream::Err,
-                &ui::render_row(ui::Face::current(), ui::Level::Fail, &text),
+                Stream::Err,
+                &ui::render_row(Face::current(), Level::Fail, &text),
             );
             return false;
         }
@@ -550,7 +1010,7 @@ fn run_steps(root: &Path, package: &Package, steps: &[&Step], fix: bool, rest: &
 
 /// A step as the user would have typed it, for the timing row.
 fn step_label(step: &Step, fix: bool, rest: &[String]) -> String {
-    std::iter::once(step.command.clone())
+    once(step.command.clone())
         .chain(step.resolved_args(fix).iter().cloned())
         .chain(rest.iter().cloned())
         .collect::<Vec<_>>()
@@ -559,27 +1019,34 @@ fn step_label(step: &Step, fix: bool, rest: &[String]) -> String {
 
 /// `node_modules` is gitignored, so install on first use rather than failing.
 pub fn ensure_bun_modules(dir: &Path, label: &str) -> bool {
+    ensure_bun_modules_with_sink(dir, label, &mut OutputSink::Stream)
+}
+
+fn ensure_bun_modules_with_sink(dir: &Path, label: &str, sink: &mut OutputSink<'_>) -> bool {
     if dir.join("node_modules").is_dir() {
         return true;
     }
     if !dir.join("package.json").is_file() {
-        ui::prefixed(
-            ui::Stream::Err,
+        emit_line(
+            sink,
+            Stream::Err,
             label,
             &format!("no package.json in {}", dir.display()),
         );
         return false;
     }
-    ui::prefixed(
-        ui::Stream::Err,
+    emit_line(
+        sink,
+        Stream::Err,
         label,
         &format!("bun install in {}", dir.display()),
     );
-    let mut cmd = crate::bun::install(dir);
-    let ok = run_prefixed(&mut cmd, label);
+    let mut cmd = bun::install(dir);
+    let ok = run_command_with_sink(&mut cmd, label, sink);
     if !ok {
-        ui::prefixed(
-            ui::Stream::Err,
+        emit_line(
+            sink,
+            Stream::Err,
             label,
             &format!("bun install failed in {}", dir.display()),
         );
@@ -588,25 +1055,74 @@ pub fn ensure_bun_modules(dir: &Path, label: &str) -> bool {
 }
 
 pub fn run_prefixed(cmd: &mut Command, label: &str) -> bool {
+    run_command_with_sink(cmd, label, &mut OutputSink::Stream)
+}
+
+fn run_command_with_sink(cmd: &mut Command, label: &str, sink: &mut OutputSink<'_>) -> bool {
     ui::apply_child_env(cmd);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            ui::prefixed(ui::Stream::Err, label, &format!("failed to start: {e}"));
+            emit_line(sink, Stream::Err, label, &format!("failed to start: {e}"));
             return false;
         }
     };
-    if let Some(out) = child.stdout.take() {
-        prefix_pipe(out, label, ui::Stream::Out);
-    }
-    if let Some(err) = child.stderr.take() {
-        prefix_pipe(err, label, ui::Stream::Err);
-    }
-    match child.wait() {
-        Ok(status) => status.success(),
+    let out = child.stdout.take();
+    let err = child.stderr.take();
+
+    let status = match sink {
+        OutputSink::Stream | OutputSink::Interleaved => scope(|s| {
+            if let Some(pipe) = out {
+                s.spawn(move || {
+                    for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                        ui::prefixed(Stream::Out, label, &line);
+                    }
+                });
+            }
+            if let Some(pipe) = err {
+                s.spawn(move || {
+                    for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                        ui::prefixed(Stream::Err, label, &line);
+                    }
+                });
+            }
+            child.wait()
+        }),
+        OutputSink::Buffer(lines) => {
+            let shared = Mutex::new(&mut **lines);
+            scope(|s| {
+                if let Some(pipe) = out {
+                    let shared = &shared;
+                    s.spawn(move || {
+                        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                            shared
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push((Stream::Out, line));
+                        }
+                    });
+                }
+                if let Some(pipe) = err {
+                    let shared = &shared;
+                    s.spawn(move || {
+                        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                            shared
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push((Stream::Err, line));
+                        }
+                    });
+                }
+                child.wait()
+            })
+        }
+    };
+
+    match status {
+        Ok(exit) => exit.success(),
         Err(e) => {
-            ui::prefixed(ui::Stream::Err, label, &format!("wait failed: {e}"));
+            emit_line(sink, Stream::Err, label, &format!("wait failed: {e}"));
             false
         }
     }
@@ -614,11 +1130,10 @@ pub fn run_prefixed(cmd: &mut Command, label: &str) -> bool {
 
 /// Forward a child's pipe, one prefixed line at a time, onto the stream it came
 /// from.
-pub fn prefix_pipe<R: std::io::Read + Send + 'static>(pipe: R, label: &str, stream: ui::Stream) {
-    use std::io::BufRead;
+pub fn prefix_pipe<R: Read + Send + 'static>(pipe: R, label: &str, stream: Stream) {
     let label = label.to_string();
-    std::thread::spawn(move || {
-        let reader = std::io::BufReader::new(pipe);
+    spawn(move || {
+        let reader = BufReader::new(pipe);
         for line in reader.lines().map_while(Result::ok) {
             ui::prefixed(stream, &label, &line);
         }
@@ -627,10 +1142,50 @@ pub fn prefix_pipe<R: std::io::Read + Send + 'static>(pipe: R, label: &str, stre
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use lets_expect::lets_expect;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::Condvar;
+    use std::thread::sleep;
+
+    use clap::Parser;
+    use lets_expect::lets_expect;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct TestSelectionCli {
+        #[command(flatten)]
+        selection: SelectionArgs,
+    }
+
+    fn make_pkg(
+        name: &str,
+        serial_group: Option<&str>,
+        kind: Option<&str>,
+        phase_steps: (Vec<Step>, Vec<Step>, Vec<Step>),
+    ) -> Package {
+        Package {
+            name: name.into(),
+            dir: ".".into(),
+            default: true,
+            database: false,
+            kind: kind.map(str::to_string),
+            serial_group: serial_group.map(str::to_string),
+            build: phase_steps.0,
+            lint: phase_steps.1,
+            test: phase_steps.2,
+            dev: Vec::new(),
+        }
+    }
+
+    fn wait_for_count(pair: &(Mutex<usize>, Condvar), target: usize) -> bool {
+        let (lock, condvar) = pair;
+        let guard = lock.lock().unwrap();
+        let (guard, _) = condvar
+            .wait_timeout_while(guard, Duration::from_secs(2), |count| *count < target)
+            .unwrap();
+        *guard >= target
+    }
 
     lets_expect! {
         expect({
@@ -1008,5 +1563,539 @@ default = false
         let err = load_packages(&root).unwrap_err();
         assert!(err.contains("one long-running process"), "{err}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn parse_cli_jobs(argv: &[&str]) -> Result<Option<usize>, String> {
+        TestSelectionCli::try_parse_from(argv)
+            .map(|cli| cli.selection.jobs)
+            .map_err(|e| e.to_string())
+    }
+
+    fn verify_serial_group_manifest_parsing() -> (Option<String>, Option<String>) {
+        let root = temp("serial-group-valid");
+        write_manifest(
+            &root,
+            r#"
+[[package]]
+name = "api"
+dir = "api"
+serial_group = "cargo"
+
+[[package]]
+name = "app"
+dir = "app"
+"#,
+        );
+        let packages = load_packages(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        (
+            packages[0].serial_group.clone(),
+            packages[1].serial_group.clone(),
+        )
+    }
+
+    fn verify_blank_serial_group_rejected() -> bool {
+        let empty_root = temp("serial-group-empty");
+        write_manifest(
+            &empty_root,
+            "[[package]]\nname = \"api\"\ndir = \"api\"\nserial_group = \"\"\n",
+        );
+        let empty_err = load_packages(&empty_root).unwrap_err();
+        let _ = fs::remove_dir_all(&empty_root);
+
+        let blank_root = temp("serial-group-blank");
+        write_manifest(
+            &blank_root,
+            "[[package]]\nname = \"worker\"\ndir = \"worker\"\nserial_group = \"   \"\n",
+        );
+        let blank_err = load_packages(&blank_root).unwrap_err();
+        let _ = fs::remove_dir_all(&blank_root);
+
+        empty_err.contains("api")
+            && empty_err.contains("serial_group")
+            && blank_err.contains("worker")
+            && blank_err.contains("serial_group")
+    }
+
+    fn verify_schedule_groups_serial_lanes_and_defers_e2e() -> bool {
+        let lint = vec![step("true", &[])];
+        let packages = [
+            make_pkg("e2e", None, Some("e2e"), (vec![], vec![], vec![])),
+            make_pkg(
+                "api",
+                Some("cargo"),
+                None,
+                (vec![], lint.clone(), lint.clone()),
+            ),
+            make_pkg("app", None, None, (vec![], lint.clone(), lint.clone())),
+            make_pkg("empty", None, None, (vec![], vec![], vec![])),
+            make_pkg(
+                "worker",
+                Some("cargo"),
+                None,
+                (vec![], lint.clone(), lint.clone()),
+            ),
+            make_pkg(
+                "docs",
+                Some("web"),
+                None,
+                (vec![], lint.clone(), lint.clone()),
+            ),
+            make_pkg(
+                "tools",
+                Some("cargo"),
+                None,
+                (vec![], lint.clone(), lint.clone()),
+            ),
+        ];
+        let selected: Vec<&Package> = packages.iter().collect();
+
+        let test_schedule = build_schedule(&selected, Phase::Test, false);
+        let test_lanes: Vec<Vec<&str>> = test_schedule
+            .lanes
+            .iter()
+            .map(|lane| lane.iter().map(|item| item.package.name.as_str()).collect())
+            .collect();
+        let test_e2e: Vec<&str> = test_schedule
+            .e2e
+            .iter()
+            .map(|item| item.package.name.as_str())
+            .collect();
+
+        // In lint, e2e has no lint steps so it is omitted from the e2e stage.
+        let lint_schedule = build_schedule(&selected, Phase::Lint, false);
+
+        test_lanes == vec![vec!["api", "worker", "tools"], vec!["app"], vec!["docs"]]
+            && test_e2e == vec!["e2e"]
+            && lint_schedule.e2e.is_empty()
+    }
+
+    fn verify_bounded_parallel_pool_respects_jobs_limit() -> bool {
+        let dummy = vec![step("true", &[])];
+        let packages: Vec<Package> = (0..6)
+            .map(|i| {
+                make_pkg(
+                    &format!("pkg{i}"),
+                    None,
+                    None,
+                    (vec![], dummy.clone(), vec![]),
+                )
+            })
+            .collect();
+        let selected: Vec<&Package> = packages.iter().collect();
+        let schedule = build_schedule(&selected, Phase::Lint, false);
+
+        let active = AtomicUsize::new(0);
+        let max_active = AtomicUsize::new(0);
+        let entered = (Mutex::new(0usize), Condvar::new());
+
+        let results = execute_schedule(
+            &schedule,
+            2,
+            false,
+            |_| {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                {
+                    let mut count = entered.0.lock().unwrap();
+                    *count += 1;
+                    entered.1.notify_all();
+                }
+                assert!(wait_for_count(&entered, 2), "lanes did not overlap");
+                sleep(Duration::from_millis(15));
+                active.fetch_sub(1, Ordering::SeqCst);
+                true
+            },
+            |_| None,
+        );
+
+        let names: Vec<String> = results.into_iter().map(|r| r.name).collect();
+        max_active.load(Ordering::SeqCst) == 2
+            && names == vec!["pkg0", "pkg1", "pkg2", "pkg3", "pkg4", "pkg5"]
+    }
+
+    fn verify_serial_group_stays_sequential_and_summary_preserves_declaration_order() -> bool {
+        let dummy = vec![step("true", &[])];
+        let packages = [
+            make_pkg("api", Some("cargo"), None, (vec![], dummy.clone(), vec![])),
+            make_pkg("app", None, None, (vec![], dummy.clone(), vec![])),
+            make_pkg(
+                "worker",
+                Some("cargo"),
+                None,
+                (vec![], dummy.clone(), vec![]),
+            ),
+            make_pkg("www", None, None, (vec![], dummy.clone(), vec![])),
+            make_pkg(
+                "tools",
+                Some("cargo"),
+                None,
+                (vec![], dummy.clone(), vec![]),
+            ),
+        ];
+        let selected: Vec<&Package> = packages.iter().collect();
+        let schedule = build_schedule(&selected, Phase::Lint, false);
+
+        let cargo_active = AtomicUsize::new(0);
+        let cargo_peak = AtomicUsize::new(0);
+        let cargo_order = Mutex::new(Vec::new());
+
+        let results = execute_schedule(
+            &schedule,
+            4,
+            false,
+            |package| {
+                if package.serial_group.as_deref() == Some("cargo") {
+                    let now = cargo_active.fetch_add(1, Ordering::SeqCst) + 1;
+                    cargo_peak.fetch_max(now, Ordering::SeqCst);
+                    cargo_order.lock().unwrap().push(package.name.clone());
+                    sleep(Duration::from_millis(15));
+                    cargo_active.fetch_sub(1, Ordering::SeqCst);
+                } else {
+                    sleep(Duration::from_millis(5));
+                }
+                true
+            },
+            |_| None,
+        );
+
+        let summary_order: Vec<String> = results.into_iter().map(|r| r.name).collect();
+        cargo_peak.load(Ordering::SeqCst) == 1
+            && *cargo_order.lock().unwrap() == vec!["api", "worker", "tools"]
+            && summary_order == vec!["api", "app", "worker", "www", "tools"]
+    }
+
+    fn verify_e2e_waits_for_all_lanes_and_summary_keeps_declaration_order() -> bool {
+        let dummy = vec![step("true", &[])];
+        let packages = [
+            make_pkg("e2e", None, Some("e2e"), (vec![], vec![], vec![])),
+            make_pkg("slow", None, None, (vec![], vec![], dummy.clone())),
+            make_pkg("fast", None, None, (vec![], vec![], dummy.clone())),
+        ];
+        let selected: Vec<&Package> = packages.iter().collect();
+        let schedule = build_schedule(&selected, Phase::Test, false);
+
+        let finished_non_e2e = AtomicUsize::new(0);
+        let mut non_e2e_seen_at_e2e_start = 0;
+
+        let results = execute_schedule(
+            &schedule,
+            2,
+            false,
+            |package| {
+                if package.name == "slow" {
+                    sleep(Duration::from_millis(35));
+                }
+                finished_non_e2e.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            |_| {
+                non_e2e_seen_at_e2e_start = finished_non_e2e.load(Ordering::SeqCst);
+                Some(true)
+            },
+        );
+
+        let names: Vec<String> = results.into_iter().map(|r| r.name).collect();
+        non_e2e_seen_at_e2e_start == 2 && names == vec!["e2e", "slow", "fast"]
+    }
+
+    fn verify_fail_fast_cancels_remaining_work_and_skips_e2e() -> bool {
+        let dummy = vec![step("true", &[])];
+        let packages = [
+            make_pkg("first", Some("g1"), None, (vec![], vec![], dummy.clone())),
+            make_pkg(
+                "second_in_g1",
+                Some("g1"),
+                None,
+                (vec![], vec![], dummy.clone()),
+            ),
+            make_pkg("other", None, None, (vec![], vec![], dummy.clone())),
+            make_pkg("queued_lane", None, None, (vec![], vec![], dummy.clone())),
+            make_pkg("e2e", None, Some("e2e"), (vec![], vec![], vec![])),
+        ];
+        let selected: Vec<&Package> = packages.iter().collect();
+        let schedule = build_schedule(&selected, Phase::Test, false);
+
+        let started_names = Mutex::new(Vec::new());
+        let mut e2e_ran = false;
+        let first_failed = (Mutex::new(0usize), Condvar::new());
+
+        let results = execute_schedule(
+            &schedule,
+            2,
+            true,
+            |package| {
+                started_names.lock().unwrap().push(package.name.clone());
+                if package.name == "first" {
+                    let mut count = first_failed.0.lock().unwrap();
+                    *count = 1;
+                    first_failed.1.notify_all();
+                    return false;
+                }
+                if package.name == "other" {
+                    // Hold worker 2 until `first` fails so `queued_lane` is never picked up.
+                    assert!(wait_for_count(&first_failed, 1));
+                    sleep(Duration::from_millis(20));
+                }
+                true
+            },
+            |_| {
+                e2e_ran = true;
+                Some(true)
+            },
+        );
+
+        let ran = started_names.into_inner().unwrap();
+        !e2e_ran
+            && !ran.contains(&"second_in_g1".to_string())
+            && !ran.contains(&"queued_lane".to_string())
+            && results.iter().any(|r| r.name == "first" && !r.ok)
+    }
+
+    fn verify_without_fail_fast_e2e_still_runs_after_failure() -> bool {
+        let dummy = vec![step("true", &[])];
+        let packages = [
+            make_pkg("api", None, None, (vec![], vec![], dummy.clone())),
+            make_pkg("app", None, None, (vec![], vec![], dummy.clone())),
+            make_pkg("e2e", None, Some("e2e"), (vec![], vec![], vec![])),
+        ];
+        let selected: Vec<&Package> = packages.iter().collect();
+        let schedule = build_schedule(&selected, Phase::Test, false);
+
+        let mut e2e_ran = false;
+        let results = execute_schedule(
+            &schedule,
+            2,
+            false,
+            |package| package.name != "api",
+            |_| {
+                e2e_ran = true;
+                Some(true)
+            },
+        );
+
+        let summary: Vec<(&str, bool)> = results.iter().map(|r| (r.name.as_str(), r.ok)).collect();
+        e2e_ran && summary == vec![("api", false), ("app", true), ("e2e", true)]
+    }
+
+    fn verify_buffered_command_captures_stdout_and_stderr() -> bool {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo out-line; echo err-line >&2"]);
+        let mut lines = Vec::new();
+        let ok = run_command_with_sink(&mut cmd, "api", &mut OutputSink::Buffer(&mut lines));
+        ok && lines.contains(&(Stream::Out, "out-line".to_string()))
+            && lines.contains(&(Stream::Err, "err-line".to_string()))
+    }
+
+    fn verify_build_fix_and_jobs_one_stay_sequential_in_declaration_order() -> bool {
+        let root = temp("sequential-modes");
+        fs::create_dir_all(&root).unwrap();
+        let log = root.join("order.log");
+        let append = |name: &str| {
+            step(
+                "sh",
+                &["-c", &format!("printf '%s\n' {name} >> {}", log.display())],
+            )
+        };
+        let packages = [
+            make_pkg(
+                "api",
+                Some("cargo"),
+                None,
+                (vec![append("api")], vec![append("api")], vec![]),
+            ),
+            make_pkg(
+                "app",
+                None,
+                None,
+                (vec![append("app")], vec![append("app")], vec![]),
+            ),
+            make_pkg(
+                "worker",
+                Some("cargo"),
+                None,
+                (vec![append("worker")], vec![append("worker")], vec![]),
+            ),
+        ];
+        let selected: Vec<&Package> = packages.iter().collect();
+        let args = SelectionArgs::default();
+
+        let build_ok = run_phase(&root, &selected, Phase::Build, false, &args, 4, &mut |_| {
+            None
+        });
+        let build_order = read_to_string(&log).unwrap();
+        fs::write(&log, "").unwrap();
+
+        let fix_ok = run_phase(&root, &selected, Phase::Lint, true, &args, 4, &mut |_| None);
+        let fix_order = read_to_string(&log).unwrap();
+        fs::write(&log, "").unwrap();
+
+        let jobs_one_ok = run_phase(&root, &selected, Phase::Lint, false, &args, 1, &mut |_| {
+            None
+        });
+        let jobs_one_order = read_to_string(&log).unwrap();
+
+        let _ = fs::remove_dir_all(&root);
+        build_ok
+            && fix_ok
+            && jobs_one_ok
+            && build_order == "api\napp\nworker\n"
+            && fix_order == "api\napp\nworker\n"
+            && jobs_one_order == "api\napp\nworker\n"
+    }
+
+    /// `types` runs a tool out of `app/node_modules`, which only exists once
+    /// `app` is installed. The install script leaves the tool behind only after
+    /// a pause, so a lane that did not wait would fail.
+    fn run_with_tool_from_a_package_not_yet_installed() -> bool {
+        let root = temp("shared-node-modules");
+        fs::create_dir_all(root.join("app")).unwrap();
+        fs::create_dir_all(root.join("types")).unwrap();
+        fs::write(
+            root.join("app/package.json"),
+            r#"{"name":"app","version":"1.0.0","scripts":{"postinstall":"sleep 0.3 && mkdir -p node_modules && touch node_modules/tool"}}"#,
+        )
+        .unwrap();
+        let lint = |script: &str| (vec![], vec![step("sh", &["-c", script])], vec![]);
+        let mut app = make_pkg("app", None, None, lint("test -f node_modules/tool"));
+        app.dir = "app".into();
+        let mut types = make_pkg(
+            "types",
+            None,
+            None,
+            lint("test -f ../app/node_modules/tool"),
+        );
+        types.dir = "types".into();
+
+        let ok = run_phase(
+            &root,
+            &[&app, &types],
+            Phase::Lint,
+            false,
+            &SelectionArgs::default(),
+            4,
+            &mut |_| None,
+        );
+        let _ = fs::remove_dir_all(&root);
+        ok
+    }
+
+    fn verify_run_phase_test_skips_e2e_under_fail_fast() -> bool {
+        let root = temp("test-phase-fail-fast");
+        fs::create_dir_all(&root).unwrap();
+        let packages = [
+            make_pkg("e2e", None, Some("e2e"), (vec![], vec![], vec![])),
+            make_pkg(
+                "bad",
+                None,
+                None,
+                (vec![], vec![], vec![step("sh", &["-c", "exit 1"])]),
+            ),
+            make_pkg(
+                "good",
+                None,
+                None,
+                (vec![], vec![], vec![step("sh", &["-c", "exit 0"])]),
+            ),
+        ];
+        let selected: Vec<&Package> = packages.iter().collect();
+        let args = SelectionArgs {
+            fail_fast: true,
+            ..SelectionArgs::default()
+        };
+        let mut e2e_called = false;
+        let ok = run_phase(&root, &selected, Phase::Test, false, &args, 2, &mut |pkg| {
+            if pkg.is_e2e() {
+                e2e_called = true;
+                Some(true)
+            } else {
+                None
+            }
+        });
+        let _ = fs::remove_dir_all(&root);
+        !ok && !e2e_called
+    }
+
+    lets_expect! {
+        expect(parse_jobs(raw)) {
+            when(raw = "1") as minimum_valid { to equal(Ok(1)) }
+            when(raw = "4") as typical_valid { to equal(Ok(4)) }
+            when(raw = " 6 ") as padded_valid { to equal(Ok(6)) }
+            when(raw = "0") as zero_rejected { to be_err }
+            when(raw = "-1") as negative_rejected { to be_err }
+            when(raw = "abc") as non_numeric_rejected { to be_err }
+            when(raw = "") as empty_rejected { to be_err }
+            when(raw = "   ") as whitespace_rejected { to be_err }
+        }
+
+        expect(resolve_jobs(flag, available)) {
+            when(flag = Some(1), available = 32) as explicit_one { to equal(Ok(1)) }
+            when(flag = Some(8), available = 4) as explicit_override { to equal(Ok(8)) }
+            when(flag = Some(0), available = 16) as explicit_zero_rejected { to be_err }
+            when(flag = None, available = 0) as default_floor_on_zero { to equal(Ok(2)) }
+            when(flag = None, available = 1) as default_floor_on_single_core { to equal(Ok(2)) }
+            when(flag = None, available = 4) as default_floor_on_four_cores { to equal(Ok(2)) }
+            when(flag = None, available = 8) as default_two_on_eight_cores { to equal(Ok(2)) }
+            when(flag = None, available = 12) as default_three_on_twelve_cores { to equal(Ok(3)) }
+            when(flag = None, available = 16) as default_cap_on_sixteen_cores { to equal(Ok(4)) }
+            when(flag = None, available = 64) as default_cap_on_many_cores { to equal(Ok(4)) }
+        }
+
+        expect(parse_cli_jobs(argv)) {
+            when(argv = &["erno"]) as omitted_flag { to equal(Ok(None)) }
+            when(argv = &["erno", "--jobs", "3"]) as long_flag { to equal(Ok(Some(3))) }
+            when(argv = &["erno", "-j", "2"]) as short_flag { to equal(Ok(Some(2))) }
+            when(argv = &["erno", "--jobs", "0"]) as cli_zero_rejected { to be_err }
+            when(argv = &["erno", "-j", "0"]) as cli_short_zero_rejected { to be_err }
+            when(argv = &["erno", "--jobs", "fast"]) as cli_non_numeric_rejected { to be_err }
+        }
+
+        expect(run_with_tool_from_a_package_not_yet_installed()) { to be_true }
+
+        expect(verify_serial_group_manifest_parsing()) {
+            when serial_group_manifest_parsing { to equal((Some("cargo".to_string()), None)) }
+        }
+
+        expect(verify_blank_serial_group_rejected()) {
+            when blank_serial_group_rejected { to be_true }
+        }
+
+        expect(verify_schedule_groups_serial_lanes_and_defers_e2e()) {
+            when schedule_groups_serial_lanes_and_defers_e2e { to be_true }
+        }
+
+        expect(verify_bounded_parallel_pool_respects_jobs_limit()) {
+            when bounded_parallel_pool_respects_jobs_limit { to be_true }
+        }
+
+        expect(verify_serial_group_stays_sequential_and_summary_preserves_declaration_order()) {
+            when serial_group_stays_sequential_and_summary_preserves_declaration_order {
+                to be_true
+            }
+        }
+
+        expect(verify_e2e_waits_for_all_lanes_and_summary_keeps_declaration_order()) {
+            when e2e_waits_for_all_lanes_and_summary_keeps_declaration_order { to be_true }
+        }
+
+        expect(verify_fail_fast_cancels_remaining_work_and_skips_e2e()) {
+            when fail_fast_cancels_remaining_work_and_skips_e2e { to be_true }
+        }
+
+        expect(verify_without_fail_fast_e2e_still_runs_after_failure()) {
+            when without_fail_fast_e2e_still_runs_after_failure { to be_true }
+        }
+
+        expect(verify_buffered_command_captures_stdout_and_stderr()) {
+            when buffered_command_captures_stdout_and_stderr { to be_true }
+        }
+
+        expect(verify_build_fix_and_jobs_one_stay_sequential_in_declaration_order()) {
+            when build_fix_and_jobs_one_stay_sequential_in_declaration_order { to be_true }
+        }
+
+        expect(verify_run_phase_test_skips_e2e_under_fail_fast()) {
+            when run_phase_test_skips_e2e_under_fail_fast { to be_true }
+        }
     }
 }

@@ -398,6 +398,7 @@ mod tests {
             default,
             database: false,
             kind: None,
+            serial_group: None,
             build: Vec::new(),
             lint: Vec::new(),
             test: Vec::new(),

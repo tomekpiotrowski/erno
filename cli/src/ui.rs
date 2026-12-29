@@ -32,7 +32,7 @@
 //! CI, `--no-color`, `NO_COLOR`, a terminal that does not do ANSI. Colour and
 //! emoji are decoration only; nothing is communicated by either alone.
 
-use std::io::{IsTerminal, Write};
+use std::io::{stderr, stdout, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -613,6 +613,88 @@ pub fn prefixed(stream: Stream, label: &str, line: &str) {
     emit(stream, &render_prefixed(color(), label, line));
 }
 
+/// Buffered output for one package, ready to flush as a single unbroken block.
+///
+/// Concurrent `lint` and `test` runs capture each package's lines and step
+/// timing rows until the package finishes, then hand this struct to
+/// [`flush_package_output`] so sibling packages never interleave mid-section.
+pub struct PackageOutput<'a> {
+    pub icon: &'a str,
+    pub package: &'a str,
+    pub lines: &'a [(Stream, String)],
+    pub step_rows: &'a [(bool, String)],
+}
+
+/// Render a buffered package block into ordered `(stream, line)` entries.
+///
+/// Separated from [`flush_package_output`] so unit tests can verify quiet mode,
+/// colour, emoji, and mixed stdout/stderr ordering without global state.
+pub fn render_package_output(
+    face: Face,
+    quiet: bool,
+    output: &PackageOutput<'_>,
+) -> Vec<(Stream, String)> {
+    let mut rendered = Vec::new();
+    if !quiet {
+        for line in render_section(face, output.icon, output.package).lines() {
+            rendered.push((Stream::Err, line.to_string()));
+        }
+    }
+    for (stream, line) in output.lines {
+        rendered.push((*stream, render_prefixed(face.color, output.package, line)));
+    }
+    for (ok, text) in output.step_rows {
+        if *ok {
+            if !quiet {
+                rendered.push((Stream::Err, render_row(face, Level::Ok, text)));
+            }
+        } else {
+            rendered.push((Stream::Err, render_row(face, Level::Fail, text)));
+        }
+    }
+    rendered
+}
+
+/// Flush a package's section header, child lines, and step timings atomically.
+///
+/// Holds [`OUTPUT_LOCK`] for the entire block so concurrent package completions
+/// never interleave, and honours `TUI_LIVE`, `--quiet`, `--no-color`, and
+/// `--no-emoji` identically to the streaming helpers.
+pub fn flush_package_output(output: &PackageOutput<'_>) {
+    if tui_live() {
+        return;
+    }
+    let rendered = render_package_output(Face::current(), quiet(), output);
+    if rendered.is_empty() {
+        return;
+    }
+    let _guard = OUTPUT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut index = 0;
+    while index < rendered.len() {
+        let stream = rendered[index].0;
+        let start = index;
+        while index < rendered.len() && rendered[index].0 == stream {
+            index += 1;
+        }
+        match stream {
+            Stream::Err => {
+                let mut err = stderr().lock();
+                for (_, line) in &rendered[start..index] {
+                    let _ = writeln!(err, "{line}");
+                }
+                let _ = err.flush();
+            }
+            Stream::Out => {
+                let mut out = stdout().lock();
+                for (_, line) in &rendered[start..index] {
+                    let _ = writeln!(out, "{line}");
+                }
+                let _ = out.flush();
+            }
+        }
+    }
+}
+
 // ── Child process environment ────────────────────────────────────────────────
 
 /// `std::process::Command` and `tokio::process::Command` share no trait, and
@@ -926,6 +1008,8 @@ pub fn abort(message: &str) -> ! {
 
 #[cfg(test)]
 mod tests {
+    use lets_expect::lets_expect;
+
     use super::*;
 
     // Colour and emoji are off in these tests by construction: `init` is never
@@ -1149,5 +1233,58 @@ mod tests {
     fn strip_ansi_removes_escapes_and_keeps_text() {
         assert_eq!(strip_ansi("\u{1b}[31mERROR\u{1b}[0m boom"), "ERROR boom");
         assert_eq!(strip_ansi("plain"), "plain");
+    }
+
+    lets_expect! {
+        expect({
+            let lines = vec![
+                (Stream::Out, "stdout line".to_string()),
+                (Stream::Err, "stderr line".to_string()),
+            ];
+            let steps = vec![
+                (true, "cargo fmt --check  120ms".to_string()),
+                (false, "cargo clippy       450ms".to_string()),
+            ];
+            let output = PackageOutput {
+                icon: icon::LINT,
+                package: "api",
+                lines: &lines,
+                step_rows: &steps,
+            };
+
+            let normal = render_package_output(Face::PLAIN, false, &output);
+            assert_eq!(
+                normal,
+                vec![
+                    (Stream::Err, String::new()),
+                    (Stream::Err, "==> api".to_string()),
+                    (Stream::Out, "[api] stdout line".to_string()),
+                    (Stream::Err, "[api] stderr line".to_string()),
+                    (Stream::Err, "  ok    cargo fmt --check  120ms".to_string()),
+                    (Stream::Err, "  fail  cargo clippy       450ms".to_string()),
+                ]
+            );
+
+            // Quiet mode suppresses section header and passing rows, but keeps
+            // child lines and failing step rows.
+            let quiet_out = render_package_output(Face::PLAIN, true, &output);
+            assert_eq!(
+                quiet_out,
+                vec![
+                    (Stream::Out, "[api] stdout line".to_string()),
+                    (Stream::Err, "[api] stderr line".to_string()),
+                    (Stream::Err, "  fail  cargo clippy       450ms".to_string()),
+                ]
+            );
+
+            // Coloured mode keeps identical visible text after stripping ANSI.
+            let coloured = render_package_output(COLOURED, false, &output);
+            let stripped: Vec<(Stream, String)> = coloured
+                .into_iter()
+                .map(|(stream, line)| (stream, strip_ansi(&line)))
+                .collect();
+            assert_eq!(stripped, normal);
+            true
+        }) to be_true
     }
 }

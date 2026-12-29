@@ -201,6 +201,7 @@ mod tests {
             default,
             database: false,
             kind: None,
+            serial_group: None,
             build: vec![],
             lint: vec![],
             test: vec![],

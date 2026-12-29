@@ -10,7 +10,7 @@ name = "erno"
 path = "src/main.rs"
 
 [dependencies]
-clap = { workspace = true }
+clap = { workspace = true, features = ["env"] }
 # Already in the tree via clap's `color` feature — listing them adds no crates.
 anstyle = "1.0"
 anstyle-query = "1.1"
