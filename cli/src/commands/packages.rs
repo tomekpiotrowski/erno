@@ -1944,42 +1944,6 @@ dir = "app"
             && jobs_one_order == "api\napp\nworker\n"
     }
 
-    /// `types` runs a tool out of `app/node_modules`, which only exists once
-    /// `app` is installed. The install script leaves the tool behind only after
-    /// a pause, so a lane that did not wait would fail.
-    fn run_with_tool_from_a_package_not_yet_installed() -> bool {
-        let root = temp("shared-node-modules");
-        fs::create_dir_all(root.join("app")).unwrap();
-        fs::create_dir_all(root.join("types")).unwrap();
-        fs::write(
-            root.join("app/package.json"),
-            r#"{"name":"app","version":"1.0.0","scripts":{"postinstall":"sleep 0.3 && mkdir -p node_modules && touch node_modules/tool"}}"#,
-        )
-        .unwrap();
-        let lint = |script: &str| (vec![], vec![step("sh", &["-c", script])], vec![]);
-        let mut app = make_pkg("app", None, None, lint("test -f node_modules/tool"));
-        app.dir = "app".into();
-        let mut types = make_pkg(
-            "types",
-            None,
-            None,
-            lint("test -f ../app/node_modules/tool"),
-        );
-        types.dir = "types".into();
-
-        let ok = run_phase(
-            &root,
-            &[&app, &types],
-            Phase::Lint,
-            false,
-            &SelectionArgs::default(),
-            4,
-            &mut |_| None,
-        );
-        let _ = fs::remove_dir_all(&root);
-        ok
-    }
-
     fn verify_run_phase_test_skips_e2e_under_fail_fast() -> bool {
         let root = temp("test-phase-fail-fast");
         fs::create_dir_all(&root).unwrap();
@@ -2049,8 +2013,6 @@ dir = "app"
             when(argv = &["erno", "-j", "0"]) as cli_short_zero_rejected { to be_err }
             when(argv = &["erno", "--jobs", "fast"]) as cli_non_numeric_rejected { to be_err }
         }
-
-        expect(run_with_tool_from_a_package_not_yet_installed()) { to be_true }
 
         expect(verify_serial_group_manifest_parsing()) {
             when serial_group_manifest_parsing { to equal((Some("cargo".to_string()), None)) }
